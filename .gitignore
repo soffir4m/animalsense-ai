@@ -1,17 +1,24 @@
 # Entorno virtual de Python (se recrea con requirements.txt)
 .venv/
+venv/
 
-# Credenciales: NUNCA deben subirse
+# Credenciales locales y plantilla pública
 .env
+.env.*
+!.env.example
+**/.streamlit/secrets.toml
 
-# Videos e imágenes de prueba (pesan demasiado)
+# Datos locales: datasets, capturas, videos y cola de envíos pendientes
 data/
 
 # Resultados automáticos de YOLO
 runs/
 
-# Pesos de modelos (YOLO los descarga automáticamente)
+# Pesos y exportaciones de modelos YOLO
 *.pt
+*.onnx
+*.engine
+*.tflite
 
 # Archivos temporales de Python
 __pycache__/

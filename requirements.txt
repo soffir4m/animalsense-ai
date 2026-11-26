@@ -1,0 +1,20 @@
+# Detección, entrenamiento y evaluación con YOLO26n.
+ultralytics==8.4.219
+
+# Versiones observadas en Windows con Python 3.12.
+opencv-python==5.1.0.95; sys_platform == "win32"
+numpy==2.5.5; sys_platform == "win32"
+torch==2.15.0; sys_platform == "win32"
+torchvision==0.29.2; sys_platform == "win32"
+
+# En Raspberry Pi OS, comprobar los binarios para ARM64 y la versión de Python.
+# Ultralytics declara torch y torchvision como dependencias en Linux.
+opencv-python; sys_platform != "win32"
+numpy; sys_platform != "win32"
+
+# Datos, configuración, almacenamiento y revisión humana.
+pandas
+PyYAML
+python-dotenv
+supabase
+streamlit

@@ -1,0 +1,75 @@
+# Los parámetros iniciales sirven para las pruebas en Windows.
+# Las secciones marcadas como futuras se aplicarán al implementar sus módulos.
+proyecto:
+  nombre: AnimalSense AI
+  zona_horaria: America/Costa_Rica
+
+modelo:
+  nombre: YOLO26n
+  # Ruta relativa a la raíz del repositorio. Usa los pesos locales existentes.
+  ruta_pesos: yolo26n.pt
+  dispositivo: cpu
+  tamano_inferencia: 640
+  confianza_minima: 0.25
+  # Desde este valor, una especie principal puede aceptarse automáticamente.
+  confianza_aceptacion_automatica: 0.60
+
+especies:
+  # Etiquetas del modelo preentrenado, usadas después de la inferencia.
+  principales:
+    - dog
+    - cat
+  # Futuro: remitir a revisión otras clases animales reconocidas por el modelo.
+  registrar_otras_especies_reconocidas: true
+  # Futuro: revisar predicciones con clase entre 0.25 (incluido) y 0.60 (excluido).
+  revisar_baja_confianza: true
+
+camara:
+  # Fuentes admitidas al implementar la lectura: imagen, video, webcam y rtsp.
+  tipo_fuente: imagen
+  ruta_local: data/prueba_perro.jpg
+  indice_webcam: 0
+  # Para RTSP, el lector usará CAMERA_RTSP_URL del entorno.
+  # Para video, limita los fotogramas procesados por segundo.
+  fps_procesamiento: 5
+  # Resolución objetivo de procesamiento para video. El flujo puede llegar
+  # con otra resolución y la imagen original se conserva en la captura.
+  resolucion:
+    ancho: 1280
+    alto: 720
+  espera_reconexion_segundos: 5
+  # Futuro: generar candidatos sin especie asignada si hay movimiento
+  # y el detector no devuelve ninguna clase animal sobre el mínimo.
+  deteccion_movimiento:
+    habilitada: false
+
+# Futuro: persistencia local de las capturas.
+capturas:
+  ruta_local: data/capturas/
+  guardar_originales: true
+  guardar_anotadas: true
+  guardar_recortes: false
+
+# Futuro: un evento por animal seguido durante su aparición.
+eventos:
+  seguimiento_temporal: true
+  tolerancia_ausencia_segundos: 3
+  evitar_registros_repetidos: true
+  admitir_animales_simultaneos: true
+
+# Futuro: conservar los pendientes localmente hasta habilitar la sincronización.
+almacenamiento:
+  sincronizar_con_supabase: false
+  ruta_pendientes: data/pendientes_envio/
+  # Reintentos adicionales por ciclo de sincronización. Si se agotan,
+  # conservar el pendiente para un ciclo posterior.
+  reintentos_maximos: 3
+  intervalo_reintentos_segundos: 10
+
+# Futuro: los módulos aplicarán esta política al emitir mensajes.
+logging:
+  nivel: INFO
+  registrar_errores: true
+  registrar_eventos_relevantes: true
+  # El código deberá ocultar contraseñas, claves y la URL RTSP.
+  ocultar_credenciales: true
