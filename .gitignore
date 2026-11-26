@@ -1,0 +1,25 @@
+# Entorno virtual de Python (se recrea con requirements.txt)
+.venv/
+
+# Credenciales: NUNCA deben subirse
+.env
+
+# Videos e imágenes de prueba (pesan demasiado)
+data/
+
+# Resultados automáticos de YOLO
+runs/
+
+# Pesos de modelos (YOLO los descarga automáticamente)
+*.pt
+
+# Archivos temporales de Python
+__pycache__/
+*.pyc
+
+# Configuración personal de VS Code
+.vscode/
+
+# Archivos del sistema de Windows
+Thumbs.db
+desktop.ini
