@@ -2,6 +2,7 @@
 
 import math
 import os
+from ast import literal_eval
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -68,6 +69,9 @@ def _validar_mapa(
 
 def _validar_yaml(secciones: Any) -> None:
     """Valida la estructura y los tipos de las ocho secciones."""
+    # Los YAML anteriores conservan el comportamiento de solo reportar animales.
+    if isinstance(secciones, dict) and isinstance(secciones.get("modelo"), dict):
+        secciones["modelo"].setdefault("detectar_personas", False)
     booleano = lambda valor: type(valor) is bool
     entero_positivo = lambda valor: type(valor) is int and valor > 0
     entero_no_negativo = lambda valor: type(valor) is int and valor >= 0
@@ -83,6 +87,7 @@ def _validar_yaml(secciones: Any) -> None:
             "tamano_inferencia": entero_positivo,
             "confianza_minima": confianza,
             "confianza_aceptacion_automatica": confianza,
+            "detectar_personas": booleano,
         },
         "especies": {
             "principales": _lista_especies,
@@ -158,6 +163,74 @@ def _ruta_validada(valor: str, campo: str, *, entrada: bool) -> Path:
     return ruta
 
 
+def _validar_metadatos_ncnn(ruta: Path, tamano_inferencia: int) -> None:
+    """Comprueba el tamaño y la tarea del exportado cuando están declarados."""
+    archivo = ruta / "metadata.yaml"
+    try:
+        with archivo.open(encoding="utf-8") as entrada:
+            metadatos = yaml.safe_load(entrada)
+    except FileNotFoundError:
+        return  # El backend admite modelos sin este archivo auxiliar.
+    except (OSError, UnicodeError, yaml.YAMLError):
+        raise ErrorConfiguracion("No se pudo leer metadata.yaml del modelo NCNN.") from None
+    if metadatos is None:
+        return
+    if not isinstance(metadatos, dict):
+        raise ErrorConfiguracion("metadata.yaml del modelo NCNN debe ser un mapa YAML.")
+    if "task" in metadatos and metadatos["task"] != "detect":
+        raise ErrorConfiguracion("El modelo NCNN debe haberse exportado para detección (task: detect).")
+    if "imgsz" not in metadatos:
+        return
+
+    tamano = metadatos["imgsz"]
+    if isinstance(tamano, str):
+        try:
+            tamano = literal_eval(tamano)
+        except (ValueError, SyntaxError):
+            raise ErrorConfiguracion("imgsz no es válido en metadata.yaml del modelo NCNN.") from None
+    if type(tamano) is int:
+        tamano = (tamano,)
+    if (
+        not isinstance(tamano, (tuple, list))
+        or len(tamano) not in (1, 2)
+        or any(type(dimension) is not int or dimension <= 0 for dimension in tamano)
+    ):
+        raise ErrorConfiguracion("imgsz del modelo NCNN debe indicar una o dos dimensiones enteras positivas.")
+    alto, ancho = tamano[0], tamano[-1]
+    if (alto, ancho) != (tamano_inferencia, tamano_inferencia):
+        raise ErrorConfiguracion(
+            f"modelo.tamano_inferencia ({tamano_inferencia}) no coincide con el tamaño "
+            f"exportado en NCNN ({alto} × {ancho}); la configuración admite un tamaño cuadrado."
+        )
+
+
+def _ruta_modelo_validada(valor: str, tamano_inferencia: int) -> Path:
+    """Resuelve pesos PyTorch o un directorio NCNN reconocido por Ultralytics."""
+    try:
+        ruta = _resolver_ruta(valor)
+        if not ruta.exists():
+            raise ErrorConfiguracion("modelo.ruta_pesos no existe.")
+        if ruta.is_file() and ruta.suffix == ".pt":
+            return ruta
+        if ruta.is_dir() and ruta.name.lower().endswith("_ncnn_model"):
+            # El backend abre el primer .param y usa su mismo nombre para el .bin.
+            parametros = next(ruta.glob("*.param"), None)
+            if parametros is None or not parametros.is_file():
+                raise ErrorConfiguracion("Modelo NCNN incompleto: falta el archivo .param.")
+            if not parametros.with_suffix(".bin").is_file():
+                raise ErrorConfiguracion("Modelo NCNN incompleto: falta el .bin correspondiente al .param.")
+        else:
+            raise ErrorConfiguracion(
+                "Formato no admitido en modelo.ruta_pesos: usa un archivo .pt o un directorio *_ncnn_model."
+            )
+    except ErrorConfiguracion:
+        raise
+    except (OSError, ValueError, RuntimeError):
+        raise ErrorConfiguracion("No se pudo comprobar la ruta de modelo.ruta_pesos.") from None
+    _validar_metadatos_ncnn(ruta, tamano_inferencia)
+    return ruta
+
+
 def _validar_url(entorno: Mapping[str, str], variable: str, esquemas: tuple[str, ...]) -> None:
     try:
         valor = entorno[variable]
@@ -215,7 +288,7 @@ def cargar_configuracion(
     _validar_yaml(secciones)
 
     modelo = secciones["modelo"]
-    modelo["ruta_pesos"] = _ruta_validada(modelo["ruta_pesos"], "modelo.ruta_pesos", entrada=True)
+    modelo["ruta_pesos"] = _ruta_modelo_validada(modelo["ruta_pesos"], modelo["tamano_inferencia"])
     camara = secciones["camara"]
     if camara["tipo_fuente"] in ("imagen", "video"):
         camara["ruta_local"] = _ruta_validada(camara["ruta_local"], "camara.ruta_local", entrada=True)

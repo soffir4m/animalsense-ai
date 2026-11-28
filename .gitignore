@@ -19,6 +19,7 @@ runs/
 *.onnx
 *.engine
 *.tflite
+*_ncnn_model/
 
 # Archivos temporales de Python
 __pycache__/

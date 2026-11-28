@@ -11,8 +11,10 @@ modelo:
   dispositivo: cpu
   tamano_inferencia: 640
   confianza_minima: 0.25
-  # Desde este valor, una especie principal puede aceptarse automáticamente.
+  # Desde este valor, una especie principal o presencia humana puede aceptarse.
   confianza_aceptacion_automatica: 0.60
+  # Incluye la clase person como evento potencial de presencia humana.
+  detectar_personas: true
 
 especies:
   # Etiquetas del modelo preentrenado, usadas después de la inferencia.
@@ -43,7 +45,8 @@ camara:
   deteccion_movimiento:
     habilitada: false
 
-# Futuro: persistencia local de las capturas.
+# Futuro: omitir por defecto todas las versiones de una captura si el detector
+# señala presencia humana, incluso cuando el fotograma también contiene animales.
 capturas:
   ruta_local: data/capturas/
   guardar_originales: true

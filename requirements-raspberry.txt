@@ -1,0 +1,11 @@
+# Raspberry Pi OS de 64 bits (Linux aarch64), verificado con Python 3.13.5.
+# Instalar primero las compilaciones CPU desde el índice oficial de PyTorch.
+-r requirements.txt
+
+torch==2.15.0+cpu; sys_platform == "linux" and platform_machine == "aarch64"
+torchvision==0.29.2+cpu; sys_platform == "linux" and platform_machine == "aarch64"
+ncnn==1.0.20261020; sys_platform == "linux" and platform_machine == "aarch64"
+portalocker==4.4.2; sys_platform == "linux" and platform_machine == "aarch64"
+tqdm==4.70.1; sys_platform == "linux" and platform_machine == "aarch64"
+
+# PNNX es opcional para exportación. Consulta docs/instalacion_raspberry.md.
