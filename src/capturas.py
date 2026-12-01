@@ -49,6 +49,7 @@ class MetadatosCaptura(TypedDict):
     detecciones: list[MetadatosDeteccion]
     rutas: dict[str, str]
     estado_almacenamiento: str
+    motivo_bloqueo: str | None
 
 
 def _metadatos_deteccion(
@@ -94,7 +95,12 @@ class AlmacenCapturas:
         self._dispositivo = configuracion.entorno.get("DEVICE_ID") or None
 
     def guardar(self, imagen: ImagenBGR, resultado: ResultadoDeteccion) -> MetadatosCaptura:
-        """Devuelve metadatos y guarda evidencias solo si el resultado lo permite."""
+        """Guarda evidencias del mismo fotograma evaluado por el detector.
+
+        El llamador debe mantener juntos el fotograma original y su resultado.
+        La coincidencia de dimensiones comprueba la geometría, pero por sí sola
+        no permite asociar un resultado con un fotograma concreto.
+        """
         _validar_imagen(imagen)
         if not isinstance(resultado, ResultadoDeteccion) or not isinstance(resultado.detecciones, tuple):
             raise ValueError("Se requiere un resultado válido del detector.")
@@ -103,7 +109,7 @@ class AlmacenCapturas:
             raise ValueError("Las dimensiones del resultado deben coincidir con las del fotograma.")
 
         detecciones = [_metadatos_deteccion(d, ancho, alto) for d in resultado.detecciones]
-        presencia = resultado.presencia_humana_detectada
+        presencia = getattr(resultado, "presencia_humana_detectada", None)
         if any(d["categoria"] == "presencia_humana" or d["especie"] == "person" for d in detecciones):
             presencia = True
 
@@ -119,15 +125,20 @@ class AlmacenCapturas:
             detecciones=detecciones,
             rutas={},
             estado_almacenamiento="guardada",
+            motivo_bloqueo=None,
         )
         if presencia is True:
             metadatos["estado_almacenamiento"] = "omitida_por_presencia_humana"
+            metadatos["motivo_bloqueo"] = "Se detectó presencia humana en el fotograma."
         elif presencia is not False:
             metadatos["estado_almacenamiento"] = "omitida_por_privacidad_indeterminada"
+            metadatos["motivo_bloqueo"] = "La evaluación de presencia humana es indeterminada."
         elif not any(d["categoria"] in ("principal", "otra_especie") for d in detecciones):
             metadatos["estado_almacenamiento"] = "omitida_sin_animales"
+            metadatos["motivo_bloqueo"] = "El fotograma no contiene detecciones animales válidas."
         elif not (self._guardar_original or self._guardar_anotada or self._guardar_recortes):
             metadatos["estado_almacenamiento"] = "almacenamiento_desactivado"
+            metadatos["motivo_bloqueo"] = "El guardado de imágenes está desactivado."
         else:
             self._persistir(imagen, resultado, metadatos)
         return metadatos
@@ -172,7 +183,9 @@ class AlmacenCapturas:
                     deteccion["ruta_recorte"] = guardar_png(f"recorte_{indice}.png", recorte)
             rutas["metadatos"] = f"{identificador}/metadatos.json"
             contenido = json.dumps(metadatos, ensure_ascii=False, indent=2, allow_nan=False)
-            escribir("metadatos.json", contenido.encode("utf-8"))
+            # Publicar el JSON completo al final permite usarlo como marca de captura terminada.
+            escribir("metadatos.json.tmp", contenido.encode("utf-8"))
+            (carpeta / "metadatos.json.tmp").rename(carpeta / "metadatos.json")
         except (OSError, cv2.error, ErrorCaptura, TypeError, ValueError):
             try:
                 for destino in escritos:

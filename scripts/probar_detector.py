@@ -72,21 +72,30 @@ class Estadisticas:
 
 
 def _guardar_anotada(
-    ruta: Path, imagen: ImagenBGR, resultado: ResultadoDeteccion, *, permitir_personas: bool = False
-) -> None:
-    """Exporta la anotación y aplica la restricción de presencia humana."""
-    if resultado.presencia_humana_detectada and not permitir_personas:
+    ruta: Path, imagen: ImagenBGR, resultado: ResultadoDeteccion
+) -> ImagenBGR | None:
+    """Valida la privacidad antes de anotar y devuelve la imagen si se exporta."""
+    presencia = getattr(resultado, "presencia_humana_detectada", None)
+    if presencia is True or any(
+        deteccion.especie == "person" or deteccion.categoria == "presencia_humana"
+        for deteccion in resultado.detecciones
+    ):
         print("Salida omitida por privacidad: se detectó presencia humana en la imagen.")
-        return
+        return None
+    if presencia is not False:
+        print("Salida omitida por privacidad: la evaluación de presencia humana es indeterminada.")
+        return None
     extension = ruta.suffix.lower()
     if extension not in {".jpg", ".jpeg", ".png"}:
         raise ValueError("La imagen anotada debe tener extensión .jpg, .jpeg o .png.")
-    correcto, datos = cv2.imencode(extension, imagen)
+    anotada = anotar_imagen(imagen, resultado)
+    correcto, datos = cv2.imencode(extension, anotada)
     if not correcto:
         raise ValueError("OpenCV no pudo codificar la imagen anotada.")
     with ruta.open("xb") as archivo:
         archivo.write(datos.tobytes())
     print(f"Imagen anotada guardada en {ruta}")
+    return anotada
 
 
 class _Visualizacion:
@@ -187,11 +196,9 @@ def main() -> int:
     fuentes.add_argument("--video", type=Path, help="Ruta de un video local.")
     fuentes.add_argument("--webcam", action="store_true", help="Usa el índice de webcam del YAML.")
     parser.add_argument("--mostrar", action="store_true", help="Abre una ventana temporal. Pulsa Q para salir.")
-    parser.add_argument("--guardar-anotada", type=Path, metavar="ARCHIVO",
-                        help="Exporta una foto anotada a un JPG o PNG nuevo.")
     parser.add_argument(
-        "--permitir-personas-en-prueba", action="store_true",
-        help="Permite exportar una fotografía local con personas que autorizaron la prueba.",
+        "--guardar-anotada", type=Path, metavar="ARCHIVO",
+        help="Exporta una foto a un JPG o PNG nuevo si la evaluación es válida y no detecta personas.",
     )
     args = parser.parse_args()
     estadisticas = Estadisticas()
@@ -210,8 +217,6 @@ def main() -> int:
         else:
             modo = camara["tipo_fuente"]
             fuente = camara["indice_webcam"] if modo == "webcam" else camara["ruta_local"]
-        if args.permitir_personas_en_prueba and (modo != "imagen" or args.guardar_anotada is None):
-            raise ValueError("--permitir-personas-en-prueba requiere una foto local y --guardar-anotada.")
         if modo == "rtsp":
             raise ValueError("Selecciona una imagen, un video local o la webcam para esta prueba.")
         if args.guardar_anotada is not None and modo != "imagen":
@@ -219,12 +224,6 @@ def main() -> int:
         if isinstance(fuente, Path) and not fuente.is_file():
             raise ValueError(f"No existe el archivo de entrada: {fuente}")
 
-        if args.permitir_personas_en_prueba:
-            print(
-                "Advertencia: la foto exportada puede identificar a personas. "
-                "Usa esta opción solo si todas autorizaron la prueba.",
-                file=sys.stderr,
-            )
         print(
             f"Perfil: {args.config.name} | Modelo: {config.secciones['modelo']['ruta_pesos'].name} "
             f"| FPS objetivo: {camara['fps_procesamiento']}"
@@ -236,13 +235,11 @@ def main() -> int:
                 imagen = cargar_imagen(fuente)
                 resultado = detector.detectar(imagen)
                 estadisticas.registrar(resultado)
-                anotada = anotar_imagen(imagen, resultado)
                 if args.guardar_anotada is not None:
-                    _guardar_anotada(
-                        args.guardar_anotada, anotada, resultado,
-                        permitir_personas=args.permitir_personas_en_prueba,
-                    )
-                if visualizacion is not None:
+                    anotada = _guardar_anotada(args.guardar_anotada, imagen, resultado)
+                else:
+                    anotada = anotar_imagen(imagen, resultado)
+                if visualizacion is not None and anotada is not None:
                     duracion_imagen = perf_counter() - inicio
                     visualizacion.mostrar(anotada)
                     while visualizacion.esperar(50):

@@ -1,6 +1,7 @@
 """Detección y anotación de animales y personas en fotogramas BGR."""
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -39,14 +40,18 @@ class DeteccionAnimal:
 
 @dataclass(frozen=True)
 class ResultadoDeteccion:
-    """Predicciones retenidas y metadatos compartidos por todo el fotograma."""
+    """Predicciones retenidas y metadatos compartidos por todo el fotograma.
+
+    La señal humana es True si se detectó una persona y None si la evaluación
+    es indeterminada. False indica ausencia de detección humana tras una
+    evaluación válida y no garantiza que el fotograma esté libre de personas.
+    """
 
     detecciones: tuple[DeteccionAnimal, ...]
     ancho: int
     alto: int
     tiempo_inferencia_ms: float | None
-    # Señal para futuras capturas, incluso si se omite person de las detecciones.
-    presencia_humana_detectada: bool = False
+    presencia_humana_detectada: bool | None = None
 
 
 def _validar_imagen(imagen: ImagenBGR) -> None:
@@ -116,22 +121,50 @@ class DetectorAnimales:
                 verbose=False,
                 save=False,
             )
+            cajas = getattr(resultado, "boxes", None)
+            if cajas is not None:
+                cajas = cajas.cpu()
         except Exception as error:
             _LOGGER.error("Falló la inferencia de YOLO (%s).", type(error).__name__)
             raise ErrorDetector("No se pudo ejecutar YOLO sobre el fotograma.") from None
 
         detecciones = []
-        presencia_humana_detectada = False
-        if resultado.boxes is not None:
-            cajas = resultado.boxes.cpu()
+        presencia_humana_detectada: bool | None = False
+        nombres = getattr(resultado, "names", None)
+        # Los nombres de clase compartidos por los backends deben incluir person
+        # para interpretar la falta de detecciones humanas.
+        evaluacion_completa = (
+            cajas is not None and isinstance(nombres, Mapping) and "person" in nombres.values()
+        )
+        if cajas is not None:
             for caja in cajas:
-                id_clase = int(caja.cls.item())
-                especie = resultado.names[id_clase]
-                confianza = float(caja.conf.item())
+                try:
+                    clase = caja.cls.item()
+                    id_clase = int(clase)
+                    especie = nombres[id_clase]
+                    confianza = float(caja.conf.item())
+                    if (
+                        id_clase < 0 or id_clase != clase
+                        or not isinstance(especie, str) or not especie.strip()
+                    ):
+                        raise ValueError("Clase inválida.")
+                    if not 0 <= confianza <= 1:
+                        raise ValueError("Confianza inválida.")
+                except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
+                    evaluacion_completa = False
+                    continue
+                if especie == "person" and confianza >= self._minima:
+                    presencia_humana_detectada = True
+                try:
+                    x1, y1, x2, y2 = caja.xyxy[0].tolist()
+                    if not (0 <= x1 < x2 <= ancho and 0 <= y1 < y2 <= alto):
+                        raise ValueError("Coordenadas inválidas.")
+                except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
+                    evaluacion_completa = False
+                    continue
                 if confianza < self._minima:
                     continue
                 if especie == "person":
-                    presencia_humana_detectada = True
                     if not self._detectar_personas:
                         continue
                     categoria = "presencia_humana"
@@ -144,8 +177,12 @@ class DetectorAnimales:
                     continue
                 if categoria == "otra_especie" and not self._registrar_otras:
                     continue
-                x1, y1, x2, y2 = caja.xyxy[0].tolist()
-                seguimiento = caja.id
+                try:
+                    seguimiento = caja.id
+                    id_seguimiento = int(seguimiento.item()) if seguimiento is not None else None
+                except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
+                    evaluacion_completa = False
+                    continue
                 detecciones.append(
                     DeteccionAnimal(
                         id_clase=id_clase,
@@ -157,10 +194,13 @@ class DetectorAnimales:
                             "revision_humana" if baja_confianza or categoria == "otra_especie"
                             else "aceptacion_automatica"
                         ),
-                        id_seguimiento=int(seguimiento.item()) if seguimiento is not None else None,
+                        id_seguimiento=id_seguimiento,
                     )
                 )
-        tiempo = resultado.speed.get("inference")
+        tiempos = getattr(resultado, "speed", None)
+        tiempo = tiempos.get("inference") if isinstance(tiempos, Mapping) else None
+        if not presencia_humana_detectada and not evaluacion_completa:
+            presencia_humana_detectada = None
         return ResultadoDeteccion(
             tuple(detecciones), ancho, alto, tiempo,
             presencia_humana_detectada=presencia_humana_detectada,
