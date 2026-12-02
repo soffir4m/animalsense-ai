@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from math import isfinite, nextafter
-from threading import Lock
+from threading import Event, Lock
 from time import monotonic, sleep
 
 import cv2
@@ -20,10 +20,16 @@ from .detector import ImagenBGR, _validar_imagen
 
 _LOGGER = logging.getLogger(__name__)
 _APERTURA_FFMPEG = Lock()
+TIEMPO_APERTURA_RTSP_MS = 10000
+TIEMPO_LECTURA_RTSP_MS = 5000
 
 
 class ErrorCamara(RuntimeError):
     """Fallo de apertura o lectura de una fuente de video."""
+
+
+class LecturaCancelada(ErrorCamara):
+    """La fuente recibió una solicitud voluntaria de parada."""
 
 
 @dataclass(frozen=True)
@@ -74,14 +80,18 @@ class LectorCamara:
     predeterminada carga el perfil Windows con `.env` deshabilitado. El lector
     conserva la resolución entregada por la fuente. Intenta reducir el búfer
     en vivo, donde el backend lo permite, y no mantiene una cola en Python.
+    La señal de cancelación puede activarse desde otro hilo. El callback
+    opcional de fases se ejecuta en el hilo propietario de la captura.
     """
 
     def __init__(
         self,
         configuracion: Configuracion | None = None,
         *,
-        tiempo_apertura_ms: int = 10000,
-        tiempo_lectura_ms: int = 5000,
+        tiempo_apertura_ms: int = TIEMPO_APERTURA_RTSP_MS,
+        tiempo_lectura_ms: int = TIEMPO_LECTURA_RTSP_MS,
+        cancelar: Event | None = None,
+        al_cambiar_fase: Callable[[str], None] | None = None,
     ) -> None:
         if type(tiempo_apertura_ms) is not int or tiempo_apertura_ms <= 0:
             raise ValueError("El tiempo de apertura debe ser un entero positivo en milisegundos.")
@@ -112,6 +122,8 @@ class LectorCamara:
             raise ValueError("LectorCamara admite fuentes rtsp, webcam y video.")
         self._en_vivo = self._tipo != "video"
         self._espera = opciones["espera_reconexion_segundos"]
+        self._cancelar = cancelar
+        self._al_cambiar_fase = al_cambiar_fase
         self._captura: cv2.VideoCapture | None = None
         self._cerrado = False
         self._fin_video = False
@@ -130,22 +142,39 @@ class LectorCamara:
     def _programar_reconexion(self) -> None:
         self._proximo_intento = monotonic() + self._espera
 
+    def _fase(self, fase: str) -> None:
+        if self._al_cambiar_fase is not None:
+            self._al_cambiar_fase(fase)
+
+    def _comprobar_cancelacion(self) -> None:
+        if self._cancelar is not None and self._cancelar.is_set():
+            raise LecturaCancelada("La lectura de video fue cancelada.")
+
     def abrir(self) -> None:
         """Realiza un intento de apertura. Los reintentos en vivo respetan la espera."""
+        self._comprobar_cancelacion()
         if self._cerrado:
             raise ErrorCamara("El lector está cerrado.")
         if self._captura is not None or self._fin_video:
             return
         espera = self._proximo_intento - monotonic()
         if espera > 0:
-            sleep(espera)
+            self._fase("espera_reconexion")
+            if self._cancelar is None:
+                sleep(espera)
+            else:
+                self._cancelar.wait(espera)
+        self._comprobar_cancelacion()
         captura = None
         try:
+            self._fase("apertura")
             if self._tipo == "rtsp":
                 with _opciones_rtsp():
+                    self._comprobar_cancelacion()
                     captura = cv2.VideoCapture(self._origen, self._backend_rtsp, self._parametros_rtsp)
             else:
                 captura = cv2.VideoCapture(self._origen)
+            self._comprobar_cancelacion()
             if not captura.isOpened():
                 raise ErrorCamara("El backend no abrió la fuente.")
             if self._en_vivo:
@@ -153,8 +182,12 @@ class LectorCamara:
             else:
                 self._fps_video = captura.get(cv2.CAP_PROP_FPS)
                 self._total_video = captura.get(cv2.CAP_PROP_FRAME_COUNT)
+            self._comprobar_cancelacion()
             self._captura = captura
+        except LecturaCancelada:
+            raise
         except Exception:
+            self._comprobar_cancelacion()
             if self._en_vivo:
                 self._programar_reconexion()
             raise ErrorCamara(f"No se pudo abrir la fuente {self._tipo}.") from None
@@ -170,12 +203,15 @@ class LectorCamara:
         except (AttributeError, cv2.error):
             pass
 
-    @staticmethod
-    def _liberar(captura: cv2.VideoCapture) -> None:
+    def _liberar(self, captura: cv2.VideoCapture) -> None:
+        self._fase("liberando")
         try:
             captura.release()
         except Exception:
+            self._fase("error_liberacion")
             _LOGGER.warning("No se pudo liberar correctamente la fuente de video.")
+        else:
+            self._fase("liberada")
 
     def _desconectar(self) -> None:
         captura, self._captura = self._captura, None
@@ -209,7 +245,10 @@ class LectorCamara:
 
     def _leer_abierta(self, captura: cv2.VideoCapture) -> Fotograma | None:
         try:
+            self._fase("lectura")
+            self._comprobar_cancelacion()
             correcto, imagen = captura.read()
+            self._comprobar_cancelacion()
             if not correcto:
                 if not self._en_vivo and self._numero and not (
                     isfinite(self._total_video) and self._numero < self._total_video
@@ -221,6 +260,7 @@ class LectorCamara:
         except ErrorCamara:
             raise
         except Exception:
+            self._comprobar_cancelacion()
             raise ErrorCamara(f"No se pudo leer un fotograma válido de la fuente {self._tipo}.") from None
 
     def leer(self) -> Fotograma | None:
@@ -228,12 +268,18 @@ class LectorCamara:
 
         En vivo reintenta tras fallos de apertura o lectura hasta recuperar la
         fuente o interrumpir la operación. Usar con `with` para liberar al salir.
+        La señal opcional interrumpe las esperas y lanza LecturaCancelada en
+        cuanto devuelve el control una llamada nativa en curso.
         """
         try:
+            self._comprobar_cancelacion()
             while not self._fin_video:
                 try:
                     self.abrir()
+                except LecturaCancelada:
+                    raise
                 except ErrorCamara:
+                    self._comprobar_cancelacion()
                     if not self._en_vivo or self._cerrado:
                         raise
                     _LOGGER.warning("No se pudo abrir la fuente %s. Se reintentará.", self._tipo)
@@ -243,7 +289,10 @@ class LectorCamara:
                     raise ErrorCamara("La fuente de video no está disponible.")
                 try:
                     fotograma = self._leer_abierta(captura)
+                except LecturaCancelada:
+                    raise
                 except ErrorCamara:
+                    self._comprobar_cancelacion()
                     if not self._en_vivo:
                         raise
                     self._desconectar()

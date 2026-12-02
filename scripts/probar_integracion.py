@@ -18,14 +18,17 @@ from typing import Any
 
 from scripts.probar_camara import _configurar, _duracion_positiva, _tipo_solicitado
 from scripts.probar_eventos import _exportar_json
-from src.camara import ErrorCamara, Fotograma, LectorCamara
+from src.camara import TIEMPO_APERTURA_RTSP_MS, ErrorCamara, Fotograma, LectorCamara, LecturaCancelada
 from src.config import Configuracion, ErrorConfiguracion
 from src.detector import DetectorAnimales, ErrorDetector, ResultadoDeteccion
 
 
 _PREFIJO = "METRICAS_INTEGRACION "
 _INTERVALO_INFORME = 0.2
-_GRACIA_CIERRE = 1.0
+# La cancelación deja retornar como máximo una operación nativa ya iniciada.
+# La apertura RTSP tiene el mayor límite. Se reservan 2 s para liberar y publicar.
+_GRACIA_CIERRE = TIEMPO_APERTURA_RTSP_MS / 1000 + 2.0
+_ESPERA_RECOLECCION = 1.0
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -67,6 +70,7 @@ class _Sesion:
 
     tipo_fuente: str | None
     condicion: Condition = field(default_factory=Condition)
+    cancelar: Event = field(default_factory=Event)
     pendiente: tuple[Fotograma, float] | None = None
     ultimo_numero: int = 0
     fin_video: bool = False
@@ -76,6 +80,13 @@ class _Sesion:
     fps_objetivo: float | None = None
     inicializacion_modelo_s: float | None = None
     inicio_operacion: float | None = None
+    fase_receptor: str = "sin_iniciar"
+    fase_al_confirmar_parada: str | None = None
+    acuse_parada_en: float | None = None
+    inicio_liberacion_en: float | None = None
+    fin_liberacion_en: float | None = None
+    liberacion_exitosa: bool | None = None
+    fin_receptor_en: float | None = None
     recibidos: int = 0
     reemplazados: int = 0
     descartados_desconexion: int = 0
@@ -87,6 +98,8 @@ class _Sesion:
     reconexiones: int = 0
     recuperacion_pendiente: bool = False
     inferencia: _Tiempos = field(default_factory=_Tiempos)
+    primera_inferencia_ms: float | None = None
+    inferencias_posteriores: _Tiempos = field(default_factory=_Tiempos)
     espera_local: _Tiempos = field(default_factory=_Tiempos)
     clases: Counter[str] = field(default_factory=Counter)
     categorias: Counter[str] = field(default_factory=Counter)
@@ -97,7 +110,23 @@ class _Sesion:
         with self.condicion:
             if self.estado == "en_curso":
                 self.estado, self.error = estado, error
+                self.acuse_parada_en = perf_counter()
+                self.fase_al_confirmar_parada = self.fase_receptor
+                self.cancelar.set()
             self.condicion.notify_all()
+
+    def registrar_fase(self, fase: str) -> None:
+        with self.condicion:
+            self.fase_receptor = fase
+            if fase == "liberando":
+                self.inicio_liberacion_en = perf_counter()
+                self.fin_liberacion_en = None
+                self.liberacion_exitosa = None
+            elif fase in ("liberada", "error_liberacion"):
+                self.fin_liberacion_en = perf_counter()
+                self.liberacion_exitosa = fase == "liberada"
+            elif fase == "terminado":
+                self.fin_receptor_en = perf_counter()
 
     def publicar(self, fotograma: Fotograma, recibido: float) -> bool:
         with self.condicion:
@@ -140,7 +169,12 @@ class _Sesion:
     def registrar_resultado(self, resultado: ResultadoDeteccion, inicio: float) -> None:
         with self.condicion:
             self.exitosas += 1
-            self.inferencia.registrar((perf_counter() - inicio) * 1000)
+            duracion = (perf_counter() - inicio) * 1000
+            self.inferencia.registrar(duracion)
+            if self.intentos == 1:
+                self.primera_inferencia_ms = duracion
+            else:
+                self.inferencias_posteriores.registrar(duracion)
             for deteccion in resultado.detecciones:
                 self.clases[deteccion.especie] += 1
                 self.categorias[deteccion.categoria] += 1
@@ -173,6 +207,8 @@ class _Sesion:
                     "intentos": self.intentos, "exitosas": self.exitosas, "fallidas": self.fallidas,
                     "en_curso": en_curso, "fps": self.exitosas / segundos if segundos else None,
                     "tiempo": self.inferencia.resumir(), "espera_local": self.espera_local.resumir(),
+                    "primera_ms": self.primera_inferencia_ms,
+                    "posteriores_promedio_ms": self.inferencias_posteriores.resumir()["promedio_ms"],
                 },
                 "totales_conciliados": (
                     self.recibidos == self.reemplazados + self.descartados_desconexion + self.intentos + pendiente
@@ -192,6 +228,15 @@ class _Sesion:
                     "fallos_apertura_observados": self.fallos_apertura,
                     "fallos_lectura_observados": self.fallos_lectura,
                     "reconexiones_observadas": self.reconexiones,
+                },
+                "cierre": {
+                    "acuse_parada_en": self.acuse_parada_en,
+                    "fase_al_confirmar_parada": self.fase_al_confirmar_parada,
+                    "fase_receptor": self.fase_receptor,
+                    "inicio_liberacion_en": self.inicio_liberacion_en,
+                    "fin_liberacion_en": self.fin_liberacion_en,
+                    "liberacion_exitosa": self.liberacion_exitosa,
+                    "fin_receptor_en": self.fin_receptor_en,
                 },
             }
 
@@ -225,9 +270,11 @@ def _recibir(config: Configuracion, sesion: _Sesion) -> None:
     origen_video: tuple[float, float] | None = None
     lectura = False
     try:
-        with LectorCamara(config) as lector:
+        with LectorCamara(config, cancelar=sesion.cancelar, al_cambiar_fase=sesion.registrar_fase) as lector:
             try:
                 lector.abrir()
+            except LecturaCancelada:
+                raise
             except ErrorCamara:
                 with sesion.condicion:
                     sesion.fallos_apertura += 1
@@ -256,6 +303,8 @@ def _recibir(config: Configuracion, sesion: _Sesion) -> None:
                     recibido = perf_counter()
                 if not sesion.publicar(fotograma, recibido):
                     return
+    except LecturaCancelada:
+        pass
     except KeyboardInterrupt:
         sesion.detener("interrumpida")
     except Exception:
@@ -265,6 +314,7 @@ def _recibir(config: Configuracion, sesion: _Sesion) -> None:
         sesion.detener("error", "Falló la lectura de video." if lectura else "Falló la apertura de video.")
     finally:
         logger.removeHandler(avisos)
+        sesion.registrar_fase("terminado")
 
 
 def _publicar(sesion: _Sesion, *, final: bool = False) -> None:
@@ -278,7 +328,10 @@ def _ejecutar_hijo() -> None:
     terminar_reportes = Event()
 
     def vigilar_salida() -> None:
-        sys.stdin.read(1)
+        try:
+            os.read(sys.stdin.fileno(), 1)
+        except OSError:
+            pass
         sesion.detener("detenida")
 
     def reportar() -> None:
@@ -303,7 +356,8 @@ def _ejecutar_hijo() -> None:
             if sesion.estado != "en_curso":
                 return
             sesion.inicio_operacion = perf_counter()
-        receptor = Thread(target=_recibir, args=(config, sesion), daemon=True)
+            sesion.fase_receptor = "iniciando"
+        receptor = Thread(target=_recibir, args=(config, sesion))
         receptor.start()
         siguiente = 0.0
         while (seleccion := sesion.tomar(siguiente)) is not None:
@@ -314,6 +368,8 @@ def _ejecutar_hijo() -> None:
             except Exception:
                 with sesion.condicion:
                     sesion.fallidas += 1
+                    if sesion.intentos == 1:
+                        sesion.primera_inferencia_ms = (perf_counter() - inicio) * 1000
                 sesion.detener("error", "Falló una inferencia. Revisa el modelo y el perfil seleccionados.")
                 break
             sesion.registrar_resultado(resultado, inicio)
@@ -329,10 +385,11 @@ def _ejecutar_hijo() -> None:
         sesion.detener("error", "La prueba de integración falló.")
     finally:
         if receptor is not None:
-            receptor.join()
+            receptor.join(timeout=_GRACIA_CIERRE)
         terminar_reportes.set()
-        reportero.join()
-        _publicar(sesion, final=True)
+        reportero.join(timeout=_ESPERA_RECOLECCION)
+        if not reportero.is_alive():
+            _publicar(sesion, final=receptor is None or not receptor.is_alive())
 
 
 def _supervisar(args: argparse.Namespace, argumentos: list[str]) -> dict[str, Any]:
@@ -341,75 +398,146 @@ def _supervisar(args: argparse.Namespace, argumentos: list[str]) -> dict[str, An
     informe = _Sesion(_tipo_solicitado(args)).informe(final=False)
     mediciones_recibidas = False
     estado_parada = None
-    cierre_forzado = False
-    mensajes: Queue[dict[str, Any] | None] = Queue()
+    fuerza_solicitada = None
+    informe_final_en: float | None = None
+    mensajes: Queue[tuple[dict[str, Any], float] | None] = Queue()
     comando = [
         sys.executable, "-B", "-c", "from scripts.probar_integracion import _ejecutar_hijo; _ejecutar_hijo()",
         *argumentos,
     ]
-    with subprocess.Popen(
+    proceso = subprocess.Popen(
         comando, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         encoding="utf-8", errors="replace", start_new_session=os.name != "nt",
         creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
         env={**os.environ, "PYTHONIOENCODING": "utf-8"},
-    ) as proceso:
-        assert proceso.stdout is not None and proceso.stdin is not None
-        campos = frozenset(informe)
+    )
+    assert proceso.stdout is not None and proceso.stdin is not None
+    salida = proceso.stdout
+    campos = frozenset(informe)
 
-        def recibir() -> None:
-            try:
-                for linea in proceso.stdout:
-                    if linea.startswith(_PREFIJO):
-                        try:
-                            mensaje = json.loads(linea[len(_PREFIJO):])
-                        except ValueError:
-                            continue
-                        if isinstance(mensaje, dict) and mensaje.keys() == campos:
-                            mensajes.put(mensaje)
-            finally:
-                mensajes.put(None)
-
-        receptor = Thread(target=recibir, daemon=True)
-        receptor.start()
+    def recibir() -> None:
         try:
-            while informe["estado"] == "en_curso":
-                restante = args.duracion - (perf_counter() - inicio)
-                if restante <= 0:
-                    estado_parada = "limite_duracion"
-                    break
-                try:
-                    mensaje = mensajes.get(timeout=min(restante, _INTERVALO_INFORME))
-                except Empty:
-                    continue
-                if mensaje is None:
-                    break
-                informe = mensaje
-                mediciones_recibidas = True
-        except KeyboardInterrupt:
-            estado_parada = "interrumpida"
+            for linea in salida:
+                if linea.startswith(_PREFIJO):
+                    try:
+                        mensaje = json.loads(linea[len(_PREFIJO):])
+                    except ValueError:
+                        continue
+                    if isinstance(mensaje, dict) and mensaje.keys() == campos:
+                        mensajes.put((mensaje, perf_counter()))
         finally:
-            proceso.stdin.close()
+            mensajes.put(None)
+
+    def registrar(mensaje: tuple[dict[str, Any], float]) -> None:
+        nonlocal informe, mediciones_recibidas, informe_final_en
+        datos, recibido_en = mensaje
+        if informe_final_en is None:
+            informe = datos
+            mediciones_recibidas = True
+            if datos["final"] is True:
+                informe_final_en = recibido_en
+
+    receptor = Thread(target=recibir, daemon=True)
+    receptor.start()
+    try:
+        while informe["estado"] == "en_curso":
+            restante = args.duracion - (perf_counter() - inicio)
+            if restante <= 0:
+                estado_parada = "limite_duracion"
+                break
             try:
-                proceso.wait(timeout=_GRACIA_CIERRE)
-            except (subprocess.TimeoutExpired, KeyboardInterrupt):
-                cierre_forzado = True
+                mensaje = mensajes.get(timeout=min(restante, _INTERVALO_INFORME))
+            except Empty:
+                continue
+            if mensaje is None:
+                break
+            registrar(mensaje)
+    except KeyboardInterrupt:
+        estado_parada = "interrumpida"
+    finally:
+        solicitud_en = perf_counter()
+        fase_solicitud = informe["cierre"]["fase_receptor"] if mediciones_recibidas else None
+        try:
+            proceso.stdin.close()
+            proceso.wait(timeout=max(0, _GRACIA_CIERRE - (perf_counter() - solicitud_en)))
+        except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+            if proceso.poll() is None:
+                fuerza_solicitada = "interrupcion_durante_cierre" if isinstance(error, KeyboardInterrupt) else "plazo_agotado"
                 proceso.kill()
-                proceso.wait()
-            receptor.join(timeout=_GRACIA_CIERRE)
-            while not mensajes.empty():
-                mensaje = mensajes.get_nowait()
-                if mensaje is not None:
-                    informe = mensaje
-                    mediciones_recibidas = True
-        if estado_parada is not None:
-            informe.update(estado=estado_parada, error=None)
-        elif informe["estado"] == "en_curso" or (proceso.returncode and not cierre_forzado):
-            informe.update(estado="error", error="El proceso de integración terminó inesperadamente.")
-    final = informe.pop("final")
-    informe["metricas_parciales"] = cierre_forzado or not final or informe["estado"] in (
+                try:
+                    proceso.wait(timeout=_ESPERA_RECOLECCION)
+                except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                    pass
+        salida_observada_en = perf_counter() if proceso.poll() is not None else None
+        receptor.join(timeout=_ESPERA_RECOLECCION)
+        if not receptor.is_alive():
+            salida.close()
+        while not mensajes.empty():
+            mensaje = mensajes.get_nowait()
+            if mensaje is not None:
+                registrar(mensaje)
+
+    informe.pop("final")
+    estado_trabajador = informe["estado"] if mediciones_recibidas else None
+    motivo_solicitud = estado_parada or (estado_trabajador if estado_trabajador != "en_curso" else None)
+    if estado_parada is not None:
+        informe["estado"] = estado_parada
+    elif informe["estado"] == "en_curso" or (
+        fuerza_solicitada is None and proceso.returncode not in (0, None)
+    ):
+        informe.update(estado="error", error=informe["error"] or "El proceso de integración terminó inesperadamente.")
+    cierre = informe["cierre"]
+    fase = cierre["fase_receptor"]
+    motivo_forzado = fuerza_solicitada
+    if fuerza_solicitada == "plazo_agotado":
+        if informe_final_en is not None:
+            motivo_forzado = "proceso_activo_tras_informe_final"
+        elif informe["inferencia"]["en_curso"]:
+            motivo_forzado = "inferencia_en_curso"
+        elif fase in ("apertura", "lectura", "liberando", "espera_reconexion"):
+            motivo_forzado = f"receptor_en_{fase}"
+        elif cierre["acuse_parada_en"] is None:
+            motivo_forzado = "sin_acuse_de_parada"
+        else:
+            motivo_forzado = "plazo_agotado_sin_informe_final"
+    completo = (
+        fuerza_solicitada is None and proceso.returncode == 0 and informe_final_en is not None
+        and cierre["acuse_parada_en"] is not None
+        and (fase == "sin_iniciar" or cierre["fin_receptor_en"] is not None)
+        and (cierre["inicio_liberacion_en"] is None or cierre["liberacion_exitosa"] is True)
+        and informe["inferencia"]["en_curso"] == 0
+    )
+    if fuerza_solicitada is not None:
+        causa = "forzada" if salida_observada_en is not None else "salida_no_confirmada_tras_kill"
+    elif proceso.returncode != 0:
+        causa = "salida_con_error"
+    elif informe_final_en is None:
+        causa = "salida_sin_informe_final"
+    else:
+        causa = "cooperativa" if completo else "cierre_no_confirmado"
+    cierre.update(
+        motivo_solicitud=motivo_solicitud,
+        estado_trabajador=estado_trabajador,
+        solicitud_parada_en=solicitud_en,
+        fase_al_solicitar_parada_observada=fase_solicitud,
+        informe_final_en=informe_final_en,
+        informe_final_recibido=informe_final_en is not None,
+        codigo_salida=proceso.returncode,
+        salida_observada_en=salida_observada_en,
+        duracion_s=salida_observada_en - solicitud_en if salida_observada_en is not None else None,
+        presupuesto_s=_GRACIA_CIERRE,
+        completo=completo,
+        causa_terminacion=causa,
+        motivo_forzado=motivo_forzado,
+    )
+    for campo, valor in tuple(cierre.items()):
+        if campo.endswith("_en"):
+            cierre.pop(campo)
+            cierre[campo.removesuffix("_en") + "_s_desde_inicio"] = valor - inicio if valor is not None else None
+    informe["metricas_parciales"] = not completo or informe["estado"] in (
         "interrumpida", "error",
     )
-    informe["cierre_forzado"] = cierre_forzado
+    informe["cierre_forzado"] = fuerza_solicitada is not None
     informe["duracion_real_s"] = perf_counter() - inicio
     if not mediciones_recibidas:
         for campo in ("recepcion", "inferencia", "detecciones", "conectividad", "totales_conciliados"):
@@ -426,6 +554,7 @@ def _mostrar(informe: dict[str, Any]) -> None:
     titulos = {
         "recepcion": "Recepción", "inferencia": "Inferencia",
         "detecciones": "Detecciones acumuladas por fotograma", "conectividad": "Conectividad observable",
+        "cierre": "Cierre",
     }
     for campo, titulo in titulos.items():
         print(f"{titulo}: {json.dumps(informe[campo], ensure_ascii=False)}")
