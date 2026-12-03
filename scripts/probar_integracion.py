@@ -1,4 +1,4 @@
-"""Mide recepción e inferencia sin ventana, sin eventos y sin guardar imágenes."""
+"""Mide recepción e inferencia sin ventana, con eventos y capturas opcionales."""
 
 from __future__ import annotations
 
@@ -17,10 +17,12 @@ from time import perf_counter
 from typing import Any
 
 from scripts.probar_camara import _configurar, _duracion_positiva, _tipo_solicitado
-from scripts.probar_eventos import _exportar_json
+from scripts.probar_eventos import _exportar_json, _guardar_si_corresponde
 from src.camara import TIEMPO_APERTURA_RTSP_MS, ErrorCamara, Fotograma, LectorCamara, LecturaCancelada
+from src.capturas import AlmacenCapturas, ErrorCaptura, MetadatosCaptura
 from src.config import Configuracion, ErrorConfiguracion
 from src.detector import DetectorAnimales, ErrorDetector, ResultadoDeteccion
+from src.eventos import ActualizacionEventos, EventoAnimal, GestorEventos
 
 
 _PREFIJO = "METRICAS_INTEGRACION "
@@ -42,7 +44,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--duracion", type=_duracion_positiva, default=30.0, metavar="SEGUNDOS",
                         help="Plazo de la prueba, incluida la inicialización (por defecto: %(default)s s).")
     parser.add_argument("--max-fotogramas", type=int, metavar="N", help="Limita los intentos de inferencia.")
-    parser.add_argument("--salida-json", type=Path, metavar="ARCHIVO", help="Escribe las métricas en un JSON nuevo.")
+    parser.add_argument("--eventos", action="store_true", help="Registra apariciones de animales.")
+    parser.add_argument("--guardar-capturas", action="store_true",
+                        help="Guarda evidencias locales cuando la privacidad lo permite (requiere --eventos).")
+    parser.add_argument("--salida-json", type=Path, metavar="ARCHIVO", help="Escribe el informe en un JSON nuevo.")
     return parser
 
 
@@ -64,11 +69,142 @@ class _Tiempos:
         }
 
 
+@dataclass(frozen=True)
+class _Inferencia:
+    fotograma: Fotograma
+    inicio: float
+    tramo: int
+
+
+@dataclass(frozen=True)
+class _CambioTramo:
+    numero: int
+
+
+class _EventosIntegrados:
+    """Estado de eventos y capturas manejado solo por el consumidor de inferencias."""
+
+    def __init__(self, config: Configuracion, id_fuente: str, guardar_capturas: bool) -> None:
+        self.gestor = GestorEventos(config)
+        self.almacen = AlmacenCapturas(config) if guardar_capturas else None
+        self.id_fuente = id_fuente
+        self.tramo = 1
+        self.registros: dict[str, dict[str, Any]] = {}
+        self.referencias: dict[str, str] = {}
+        self.bloqueos: dict[str, dict[str, Any]] = {}
+        self.capturas: list[dict[str, Any]] = []
+        self.especies: Counter[str] = Counter()
+        self.revisiones: Counter[str] = Counter()
+        self.cierres: Counter[str] = Counter()
+        self.maximo_simultaneos = 0
+        self.intentos_captura = 0
+        self.bloqueos_privacidad = 0
+        self.otras_omisiones = 0
+        self.errores_escritura = 0
+        self.tiempos_escritura = _Tiempos()
+
+    def _cerrar(self, eventos: tuple[EventoAnimal, ...], motivo: str) -> None:
+        for evento in eventos:
+            if evento.confirmado:
+                datos = evento.a_dict()
+                datos.update(
+                    tramo=self.tramo, motivo_cierre=motivo,
+                    id_captura=self.referencias.pop(evento.id_evento, None),
+                    ultimo_bloqueo_captura=self.bloqueos.pop(evento.id_evento, None),
+                )
+                self.registros[evento.id_evento] = datos
+                self.especies[evento.especie_predominante] += 1
+                self.revisiones[evento.estado_revision] += 1
+                self.cierres[motivo] += 1
+
+    def cambiar_tramo(self, nuevo: int) -> None:
+        if self.tramo != nuevo:
+            self._cerrar(self.gestor.cerrar_fuente(self.id_fuente), "desconexion")
+            self.tramo = nuevo
+
+    def observar(self, fotograma: Fotograma, resultado: ResultadoDeteccion) -> ActualizacionEventos:
+        cambio = self.gestor.actualizar(
+            self.id_fuente, resultado, fotograma.tiempo_observacion,
+            fecha_observacion=fotograma.fecha_observacion,
+        )
+        self._cerrar(cambio.cerrados, "tolerancia_ausencia")
+        observados = sum(
+            e.confirmado and e.ultima_observacion == fotograma.tiempo_observacion for e in cambio.activos
+        )
+        self.maximo_simultaneos = max(self.maximo_simultaneos, observados)
+        return cambio
+
+    def guardar(self, fotograma: Fotograma, resultado: ResultadoDeteccion, cambio: ActualizacionEventos) -> None:
+        if self.almacen is None:
+            return
+        nuevas: dict[str, MetadatosCaptura] = {}
+        omisiones: dict[str, dict[str, Any]] = {}
+        inicio = perf_counter()
+        try:
+            por_privacidad = _guardar_si_corresponde(
+                self.almacen, fotograma.imagen, resultado, cambio, fotograma.tiempo_observacion,
+                self.referencias, nuevas, omisiones,
+            )
+        except ErrorCaptura:
+            # Solo el almacén puede lanzar este error, después de identificar eventos elegibles.
+            self.intentos_captura += 1
+            self.errores_escritura += 1
+            self.tiempos_escritura.registrar((perf_counter() - inicio) * 1000)
+            return
+        if not (nuevas or omisiones):
+            return
+        self.intentos_captura += 1
+        origen = {
+            "numero_fotograma": fotograma.numero,
+            "tramo": self.tramo,
+            "tiempo_observacion": fotograma.tiempo_observacion,
+            "fecha_observacion": fotograma.fecha_observacion.isoformat() if fotograma.fecha_observacion else None,
+        }
+        if nuevas:
+            self.tiempos_escritura.registrar((perf_counter() - inicio) * 1000)
+            for captura in nuevas.values():
+                self.capturas.append({
+                    **origen, "id_captura": captura["id_captura"], "fecha_guardado": captura["fecha_hora"],
+                    "rutas": captura["rutas"],
+                    "rutas_recortes": [d["ruta_recorte"] for d in captura["detecciones"] if d["ruta_recorte"]],
+                })
+        else:
+            self.bloqueos_privacidad += por_privacidad
+            self.otras_omisiones += not por_privacidad
+            self.bloqueos.update((identificador, {**origen, **omision}) for identificador, omision in omisiones.items())
+
+    def finalizar(self, motivo: str) -> dict[str, Any]:
+        self._cerrar(self.gestor.cerrar(), motivo)
+        return {"cerrados": list(self.registros.values()), "capturas": self.capturas}
+
+    def resumen(self) -> dict[str, Any]:
+        return {
+            "id_fuente": self.id_fuente, "tramo": self.tramo,
+            "confirmados": self.gestor.total_confirmados,
+            "cerrados": len(self.registros),
+            "confirmados_sin_cierre_registrado": self.gestor.total_confirmados - len(self.registros),
+            "cerrados_por_especie": dict(self.especies), "motivos_cierre": dict(self.cierres),
+            "aceptacion_automatica": self.revisiones["aceptacion_automatica"],
+            "revision_humana": self.revisiones["revision_humana"],
+            "maximo_confirmados_observados_simultaneamente": self.maximo_simultaneos,
+            "capturas": {
+                "intentos": self.intentos_captura, "guardadas": len(self.capturas),
+                "bloqueos_privacidad": self.bloqueos_privacidad, "otras_omisiones": self.otras_omisiones,
+                "errores_escritura": self.errores_escritura,
+                "tiempo_escritura": {**self.tiempos_escritura.resumir(), "total_ms": self.tiempos_escritura.suma},
+            },
+        }
+
+
 @dataclass
 class _Sesion:
     """Estado compartido. La condición protege la ranura y los contadores."""
 
     tipo_fuente: str | None
+    eventos_habilitados: bool = False
+    capturas_habilitadas: bool = False
+    tramo: int = 1
+    resumen_eventos: dict[str, Any] | None = None
     condicion: Condition = field(default_factory=Condition)
     cancelar: Event = field(default_factory=Event)
     pendiente: tuple[Fotograma, float] | None = None
@@ -145,10 +281,12 @@ class _Sesion:
             self.condicion.notify_all()
             return True
 
-    def tomar(self, siguiente: float) -> tuple[Fotograma, float] | None:
+    def tomar(self, siguiente: float, tramo_actual: int | None = None) -> _Inferencia | _CambioTramo | None:
         """Retira la ranura cuando corresponde iniciar otro intento."""
         with self.condicion:
             while self.estado == "en_curso":
+                if tramo_actual is not None and tramo_actual != self.tramo:
+                    return _CambioTramo(self.tramo)
                 if self.pendiente is None:
                     if self.fin_video:
                         self.detener("fin_video")
@@ -163,7 +301,7 @@ class _Sesion:
                 self.pendiente = None
                 self.intentos += 1
                 self.espera_local.registrar((inicio - recibido) * 1000)
-                return fotograma, inicio
+                return _Inferencia(fotograma, inicio, self.tramo)
             return None
 
     def registrar_resultado(self, resultado: ResultadoDeteccion, inicio: float) -> None:
@@ -182,12 +320,12 @@ class _Sesion:
                 self.suma_confianza[especie] = self.suma_confianza.get(especie, 0.0) + deteccion.confianza
             self.presencia[resultado.presencia_humana_detectada] += 1
 
-    def informe(self, *, final: bool) -> dict[str, Any]:
+    def informe(self, *, final: bool, registros: dict[str, Any] | None = None) -> dict[str, Any]:
         with self.condicion:
             en_curso = self.intentos - self.exitosas - self.fallidas
             pendiente = int(self.pendiente is not None)
             segundos = perf_counter() - self.inicio_operacion if self.inicio_operacion is not None else None
-            return {
+            informe = {
                 "tipo_fuente": self.tipo_fuente,
                 "estado": self.estado,
                 "error": self.error,
@@ -239,6 +377,12 @@ class _Sesion:
                     "fin_receptor_en": self.fin_receptor_en,
                 },
             }
+            if self.eventos_habilitados:
+                informe["eventos"] = {
+                    "habilitados": True, "capturas_habilitadas": self.capturas_habilitadas,
+                    "resumen": self.resumen_eventos, "registros": registros,
+                }
+            return informe
 
 
 class _AvisosLectura(logging.Handler):
@@ -258,6 +402,7 @@ class _AvisosLectura(logging.Handler):
                 sesion.recuperacion_pendiente = True
                 sesion.descartados_desconexion += sesion.pendiente is not None
                 sesion.pendiente = None
+                sesion.tramo += 1
                 sesion.condicion.notify_all()
 
 
@@ -317,14 +462,15 @@ def _recibir(config: Configuracion, sesion: _Sesion) -> None:
         sesion.registrar_fase("terminado")
 
 
-def _publicar(sesion: _Sesion, *, final: bool = False) -> None:
-    print(_PREFIJO + json.dumps(sesion.informe(final=final), ensure_ascii=True, allow_nan=False), flush=True)
+def _publicar(sesion: _Sesion, *, final: bool = False, registros: dict[str, Any] | None = None) -> None:
+    informe = sesion.informe(final=final, registros=registros)
+    print(_PREFIJO + json.dumps(informe, ensure_ascii=True, allow_nan=False), flush=True)
 
 
 def _ejecutar_hijo() -> None:
     """Ejecuta recepción e inferencia dentro del mismo proceso."""
     args = _parser().parse_args()
-    sesion = _Sesion(_tipo_solicitado(args))
+    sesion = _Sesion(_tipo_solicitado(args), args.eventos, args.guardar_capturas)
     terminar_reportes = Event()
 
     def vigilar_salida() -> None:
@@ -342,12 +488,20 @@ def _ejecutar_hijo() -> None:
     reportero = Thread(target=reportar, daemon=True)
     reportero.start()
     receptor: Thread | None = None
+    eventos: _EventosIntegrados | None = None
+    registros: dict[str, Any] | None = None
     try:
         config = _configurar(args)
+        tipo_fuente = config.secciones["camara"]["tipo_fuente"]
         with sesion.condicion:
-            sesion.tipo_fuente = config.secciones["camara"]["tipo_fuente"]
+            sesion.tipo_fuente = tipo_fuente
             sesion.modelo = config.secciones["modelo"]["ruta_pesos"].name
             sesion.fps_objetivo = config.secciones["camara"]["fps_procesamiento"]
+        if args.eventos:
+            # Cada ejecución usa una sola fuente lógica. Nunca se usa la URL como identificador.
+            eventos = _EventosIntegrados(config, tipo_fuente, args.guardar_capturas)
+            with sesion.condicion:
+                sesion.resumen_eventos = eventos.resumen()
         intervalo = 1 / sesion.fps_objetivo
         inicio = perf_counter()
         detector = DetectorAnimales(config)
@@ -360,8 +514,14 @@ def _ejecutar_hijo() -> None:
         receptor = Thread(target=_recibir, args=(config, sesion))
         receptor.start()
         siguiente = 0.0
-        while (seleccion := sesion.tomar(siguiente)) is not None:
-            fotograma, inicio = seleccion
+        while (seleccion := sesion.tomar(siguiente, eventos.tramo if eventos is not None else None)) is not None:
+            if isinstance(seleccion, _CambioTramo):
+                assert eventos is not None
+                eventos.cambiar_tramo(seleccion.numero)
+                with sesion.condicion:
+                    sesion.resumen_eventos = eventos.resumen()
+                continue
+            fotograma, inicio = seleccion.fotograma, seleccion.inicio
             siguiente = inicio + intervalo
             try:
                 resultado = detector.detectar(fotograma.imagen)
@@ -373,6 +533,15 @@ def _ejecutar_hijo() -> None:
                 sesion.detener("error", "Falló una inferencia. Revisa el modelo y el perfil seleccionados.")
                 break
             sesion.registrar_resultado(resultado, inicio)
+            if eventos is not None:
+                eventos.cambiar_tramo(seleccion.tramo)
+                cambio = eventos.observar(fotograma, resultado)
+                with sesion.condicion:
+                    sesion.resumen_eventos = eventos.resumen()
+                if args.guardar_capturas:
+                    eventos.guardar(fotograma, resultado, cambio)
+                    with sesion.condicion:
+                        sesion.resumen_eventos = eventos.resumen()
             if sesion.intentos == args.max_fotogramas:
                 sesion.detener("limite_fotogramas")
     except ErrorConfiguracion as error:
@@ -386,16 +555,31 @@ def _ejecutar_hijo() -> None:
     finally:
         if receptor is not None:
             receptor.join(timeout=_GRACIA_CIERRE)
+        # El último aviso de desconexión puede llegar mientras el lector se libera.
+        # Si sigue bloqueado, solo se conservan las instantáneas ya publicadas.
+        if eventos is not None and (receptor is None or not receptor.is_alive()):
+            try:
+                with sesion.condicion:
+                    tramo, motivo = sesion.tramo, sesion.estado
+                eventos.cambiar_tramo(tramo)
+                registros = eventos.finalizar(motivo)
+                with sesion.condicion:
+                    sesion.resumen_eventos = eventos.resumen()
+            except Exception:
+                registros = None
+                with sesion.condicion:
+                    sesion.error = sesion.error or "No se pudieron finalizar los eventos."
         terminar_reportes.set()
         reportero.join(timeout=_ESPERA_RECOLECCION)
         if not reportero.is_alive():
-            _publicar(sesion, final=receptor is None or not receptor.is_alive())
+            final = receptor is None or not receptor.is_alive()
+            _publicar(sesion, final=final, registros=registros if final else None)
 
 
 def _supervisar(args: argparse.Namespace, argumentos: list[str]) -> dict[str, Any]:
     """Conserva el último informe y para el trabajo aunque la lectura siga bloqueada."""
     inicio = perf_counter()
-    informe = _Sesion(_tipo_solicitado(args)).informe(final=False)
+    informe = _Sesion(_tipo_solicitado(args), args.eventos, args.guardar_capturas).informe(final=False)
     mediciones_recibidas = False
     estado_parada = None
     fuerza_solicitada = None
@@ -539,6 +723,21 @@ def _supervisar(args: argparse.Namespace, argumentos: list[str]) -> dict[str, An
     )
     informe["cierre_forzado"] = fuerza_solicitada is not None
     informe["duracion_real_s"] = perf_counter() - inicio
+    if (eventos := informe.get("eventos")) is not None:
+        resumen, registros = eventos["resumen"], eventos["registros"]
+        if registros is None:
+            # Las instantáneas periódicas solo confirman los contadores recibidos.
+            eventos["estado_informe"] = "sin_datos" if resumen is None else "parcial"
+            informe["metricas_parciales"] = True
+        else:
+            eventos["estado_informe"] = "parcial" if informe["metricas_parciales"] else "completo"
+            if estado_parada is not None and "detenida" in resumen["motivos_cierre"]:
+                # El supervisor conoce el motivo de la solicitud hecha por stdin.
+                motivos = resumen["motivos_cierre"]
+                motivos[estado_parada] = motivos.get(estado_parada, 0) + motivos.pop("detenida")
+                for evento in registros["cerrados"]:
+                    if evento["motivo_cierre"] == "detenida":
+                        evento["motivo_cierre"] = estado_parada
     if not mediciones_recibidas:
         for campo in ("recepcion", "inferencia", "detecciones", "conectividad", "totales_conciliados"):
             informe[campo] = None
@@ -558,6 +757,12 @@ def _mostrar(informe: dict[str, Any]) -> None:
     }
     for campo, titulo in titulos.items():
         print(f"{titulo}: {json.dumps(informe[campo], ensure_ascii=False)}")
+    if (eventos := informe.get("eventos")) is not None:
+        print(f"Informe de apariciones: {eventos['estado_informe']}")
+        print(f"Eventos: {json.dumps(eventos['resumen'], ensure_ascii=False)}")
+        print("Los eventos estiman apariciones en la fuente. Un mismo animal puede aparecer en varios eventos.")
+        if eventos["capturas_habilitadas"]:
+            print("La ausencia de detección humana no garantiza la ausencia real de personas.")
     print(f"Totales conciliados: {informe['totales_conciliados']}")
     if informe["metricas_parciales"]:
         print("Métricas parciales." + (" Cierre forzado del proceso." if informe["cierre_forzado"] else ""))
@@ -573,6 +778,8 @@ def main() -> int:
         parser.error("--webcam requiere un índice no negativo.")
     if args.max_fotogramas is not None and args.max_fotogramas <= 0:
         parser.error("--max-fotogramas debe ser mayor que cero.")
+    if args.guardar_capturas and not args.eventos:
+        parser.error("--guardar-capturas requiere --eventos.")
     if args.salida_json is not None and args.salida_json.exists():
         parser.error("El archivo de salida JSON ya existe.")
     try:
