@@ -59,6 +59,7 @@ class Sincronizador:
         self, cola: ColaPersistente, configuracion: Configuracion, *, autorizar_evidencias: bool = False,
         lote_maximo: int = 20, espera_maxima: float = 300,
         crear_cliente: Callable[[], _ClienteEnvio] | None = None,
+        capturas_autorizadas: tuple[str, ...] | None = None,
     ) -> None:
         if type(lote_maximo) is not int or lote_maximo <= 0 or not isfinite(espera_maxima) or espera_maxima <= 0:
             raise ValueError("El tamaño del lote y la espera máxima deben ser positivos.")
@@ -72,6 +73,7 @@ class Sincronizador:
         self._lote_maximo = lote_maximo
         self._espera_maxima = espera_maxima
         self._autorizar_evidencias = autorizar_evidencias is True
+        self._capturas_autorizadas = capturas_autorizadas
 
     def _espera_reintento(self, numero: int) -> float:
         try:
@@ -143,7 +145,7 @@ class Sincronizador:
                 for _ in range(self._lote_maximo):
                     if detener is not None and detener.is_set():
                         break
-                    recurso = self.cola._reclamar(self.dispositivo, self._autorizar_evidencias)
+                    recurso = self.cola._reclamar(self.dispositivo, self._autorizar_evidencias, self._capturas_autorizadas)
                     if recurso is None:
                         break
                     inicializando = False

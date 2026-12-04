@@ -330,17 +330,32 @@ class ColaPersistente:
                     WHERE dispositivo=? AND estado='reintento' AND intentos_ciclo=0
                 """, (self._reloj(), dispositivo)).rowcount
 
-    def _reclamar(self, dispositivo: str, incluir_evidencias: bool) -> RecursoReclamado | None:
+    def _reclamar(
+        self, dispositivo: str, incluir_evidencias: bool, capturas_autorizadas: tuple[str, ...] | None = None,
+    ) -> RecursoReclamado | None:
         ahora = self._reloj()
+        # None conserva el modo de los diagnósticos anteriores. Una lista limita
+        # tanto la captura como los eventos que podrían volver a verificarla.
+        filtro = ""
+        if capturas_autorizadas is not None:
+            if capturas_autorizadas:
+                marcas = ",".join("?" for _ in capturas_autorizadas)
+                filtro = f"""AND (
+                    coalesce(r.id_captura, CASE WHEN r.tipo='captura' THEN r.uuid END) IN ({marcas})
+                    OR (r.tipo='evento' AND r.id_captura IS NULL)
+                )"""
+            else:
+                filtro = "AND r.tipo='evento' AND r.id_captura IS NULL"
         with self._conexion(escritura=True) as db:
-            fila = db.execute("""
+            fila = db.execute(f"""
                 SELECT r.*, c.datos AS datos_captura FROM recursos r
                 LEFT JOIN recursos c ON c.tipo='captura' AND c.uuid=r.id_captura AND c.dispositivo=r.dispositivo
                 WHERE r.dispositivo=? AND r.estado IN ('pendiente','reintento') AND r.proximo_intento <= ?
                   AND (? OR (r.tipo='evento' AND r.id_captura IS NULL))
                   AND (r.id_captura IS NULL OR c.estado='sincronizado')
+                  {filtro}
                 ORDER BY r.proximo_intento, r.creado, r.tipo, r.uuid LIMIT 1
-            """, (dispositivo, ahora, incluir_evidencias)).fetchone()
+            """, (dispositivo, ahora, incluir_evidencias, *(capturas_autorizadas or ()))).fetchone()
             if fila is None:
                 return None
             tipo, uuid, numero = fila["tipo"], fila["uuid"], fila["intentos"] + 1
