@@ -20,6 +20,7 @@ from src.cola_persistente import ColaPersistente, ErrorCola
 from src.config import RAIZ_PROYECTO, Configuracion, ErrorConfiguracion, cargar_configuracion
 from src.detector import DetectorAnimales, ErrorDetector, ResultadoDeteccion
 from src.eventos import ActualizacionEventos, EventoAnimal
+from src.monitoreo import MonitoreoEnVivo
 from src.sincronizacion import Sincronizador
 from src.supabase_cliente import ErrorSupabase, _PATRON_DISPOSITIVO, _texto_patron
 
@@ -141,12 +142,13 @@ def _error_vision(sesion: _Sesion, mensaje: str) -> None:
 
 def operar_vision(
     config: Configuracion, cola: ColaPersistente, sesion: _Sesion, publicar: Publicar, *,
-    max_fotogramas: int | None = None,
+    max_fotogramas: int | None = None, monitoreo_en_vivo: bool = False,
 ) -> None:
     """Procesa la ranura más reciente y cierra eventos con una única instancia de detección."""
     inicio = perf_counter()
     eventos = None
     receptor = None
+    monitoreo = None
     siguiente_informe = inicio
     lista = False
     fin_operacion = None
@@ -159,7 +161,8 @@ def operar_vision(
             informe["duracion_operacion_s"] = duracion
             for campo, total in (("recepcion", sesion.recibidos), ("inferencia", sesion.exitosas)):
                 informe[campo]["fps"] = total / duracion if duracion > 0 else None
-        informe.update(listo=lista, cola=_estadisticas(cola), muestra_en=perf_counter())
+        informe.update(listo=lista, cola=_estadisticas(cola), muestra_en=perf_counter(),
+                       monitoreo_en_vivo=monitoreo_en_vivo)
         publicar(informe)
 
     try:
@@ -168,6 +171,13 @@ def operar_vision(
         fps = config.secciones["camara"]["fps_procesamiento"]
         sesion.fps_objetivo = fps
         eventos = _EventosPersistentes(config, sesion.tipo_fuente, sesion.capturas_habilitadas, cola)
+        if monitoreo_en_vivo and not sesion.cancelar.is_set():
+            try:
+                monitoreo = MonitoreoEnVivo(sesion)
+            except OSError:
+                _error_vision(sesion, "No se pudo abrir el puerto local de monitoreo. Comprueba si está ocupado.")
+                return
+            sesion.al_perder_lectura = monitoreo.invalidar
         detector = DetectorAnimales(config)
         sesion.inicializacion_modelo_s = perf_counter() - inicio
         if sesion.cancelar.is_set():
@@ -192,6 +202,8 @@ def operar_vision(
                     _error_vision(sesion, "Falló una inferencia. Se cerrarán las apariciones confirmadas.")
                     break
                 sesion.registrar_resultado(resultado, comienzo)
+                if monitoreo is not None:
+                    monitoreo.publicar(seleccion, resultado)
                 eventos.cambiar_tramo(seleccion.tramo)
                 cambio = eventos.observar(fotograma, resultado)
                 eventos.guardar(fotograma, resultado, cambio)
@@ -224,6 +236,8 @@ def operar_vision(
                 _error_vision(sesion, "No se confirmó la persistencia local al cerrar la operación.")
         if receptor is not None:
             receptor.join(timeout=_ESPERA_LECTOR)
+        if monitoreo is not None:
+            monitoreo.cerrar()
         informar(final=receptor is None or (not receptor.is_alive() and sesion.liberacion_exitosa is not False))
 
 
@@ -285,7 +299,8 @@ def ejecutar_hijo(modo: str, argumentos: list[str]) -> None:
         config = configurar(args, vision=vision)
         cola = ColaPersistente.desde_configuracion(config)
         if sesion is not None:
-            operar_vision(config, cola, sesion, publicar, max_fotogramas=args.max_fotogramas)
+            operar_vision(config, cola, sesion, publicar, max_fotogramas=args.max_fotogramas,
+                          monitoreo_en_vivo=args.monitoreo_en_vivo)
         else:
             if args.reanudar_sincronizacion and not detener.is_set():
                 cola.reanudar(config.entorno["DEVICE_ID"])

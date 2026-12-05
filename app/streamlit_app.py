@@ -9,9 +9,11 @@ import streamlit as st
 
 from app import vistas
 from app.dataset_vista import dataset_entrenamiento
+from app.monitoreo_vista import monitoreo_en_vivo
 from app.repositorio import Ajustes, ErrorWeb, RepositorioRevisor
 
 
+_MONITOREO = "Monitoreo en vivo"
 _PAGINAS = {
     "Resumen": vistas.resumen,
     "Eventos": vistas.eventos,
@@ -75,7 +77,7 @@ def _navegacion() -> str:
         st.caption("Sesión de revisión autorizada")
         st.divider()
         st.session_state.setdefault("navegacion_principal", "Resumen")
-        pagina = st.radio("Navegación", list(_PAGINAS), index=None, key="navegacion_principal",
+        pagina = st.radio("Navegación", [_MONITOREO, *_PAGINAS], index=None, key="navegacion_principal",
                           label_visibility="collapsed")
         st.divider()
         st.button("Actualizar datos", on_click=_actualizar, width="stretch")
@@ -93,6 +95,9 @@ def main() -> None:
     try:
         repo.verificar()
         pagina = _navegacion()
+        if pagina == _MONITOREO:
+            monitoreo_en_vivo(repo)
+            return
         if "datos_panel" not in st.session_state:
             with st.spinner("Consultando Supabase…"):
                 st.session_state["datos_panel"] = vistas.Panel(**repo.consultar())

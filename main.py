@@ -21,6 +21,7 @@ from src.operacion import PREFIJO
 
 _GRACIA_CIERRE = 12.0
 _ESPERA_RECOLECCION = 1.0
+_AVISO_SIN_FOTOGRAMAS_S = 12.0
 
 
 def _uuid_captura(texto: str) -> str:
@@ -47,6 +48,8 @@ def crear_parser() -> argparse.ArgumentParser:
     parser.add_argument("--reanudar-sincronizacion", action="store_true",
                         help="Levanta una pausa persistente después de corregir el acceso.")
     parser.add_argument("--guardar-capturas", action="store_true", help="Guarda evidencias permitidas de forma local.")
+    parser.add_argument("--monitoreo-en-vivo", action="store_true",
+                        help="Publica la vista previa permitida en el puerto 8765 de localhost.")
     parser.add_argument("--autorizar-captura", metavar="UUID", type=_uuid_captura, action="append", default=[],
                         help="Autoriza una captura ya revisada visualmente. Repite la opción para cada UUID.")
     parser.add_argument("--directorio-cola", type=Path, metavar="CARPETA", help="Usa otra carpeta para SQLite.")
@@ -156,6 +159,9 @@ def _supervisar(args: argparse.Namespace, argumentos: list[str]) -> dict[str, An
     sync_fallo_arranque = False
     sync_salida_notificada = False
     vision_fallo_arranque = False
+    ultimos_recibidos = None
+    ultima_actividad = inicio
+    aviso_adquisicion = False
     anterior = signal.getsignal(signal.SIGTERM)
 
     def terminar(_numero: int, _marco: Any) -> None:
@@ -182,6 +188,15 @@ def _supervisar(args: argparse.Namespace, argumentos: list[str]) -> dict[str, An
                 if principal.proceso.poll() is not None:
                     break
                 mediciones = vision.informe() if vision is not None else None
+                if mediciones and mediciones.get("listo"):
+                    recibidos = mediciones["recepcion"]["fotogramas_recibidos"]
+                    if recibidos != ultimos_recibidos:
+                        ultimos_recibidos, ultima_actividad = recibidos, perf_counter()
+                        aviso_adquisicion = False
+                    elif not aviso_adquisicion and perf_counter() - ultima_actividad >= _AVISO_SIN_FOTOGRAMAS_S:
+                        print("Advertencia: no se han reportado fotogramas nuevos en 12 s. Comprueba la fuente de video.",
+                              file=sys.stderr, flush=True)
+                        aviso_adquisicion = True
                 if args.sincronizar and vision is not None and sincronizacion is None and not sync_fallo_arranque:
                     if mediciones and mediciones.get("listo") and not mediciones.get("final"):
                         try:
@@ -240,13 +255,16 @@ def _supervisar(args: argparse.Namespace, argumentos: list[str]) -> dict[str, An
     if motivo == "detenida":
         motivo = (datos_v or datos_s or {}).get("estado", "detenida")
     estado = "interrumpida" if motivo == "interrumpida" else "correcto"
-    if estado != "interrumpida" and (error_vision or not completo):
+    adquiridos = (datos_v or {}).get("recepcion", {}).get("fotogramas_recibidos", 0)
+    sin_fotogramas = vision is not None and not adquiridos
+    if estado != "interrumpida" and (error_vision or sin_fotogramas or not completo):
         estado = "error"
     elif estado == "correcto" and fallo_sync:
         estado = "sincronizacion_degradada"
     muestras = [datos for datos in (datos_v, datos_s) if datos and datos.get("cola") is not None]
     cola = max(muestras, key=lambda datos: datos["muestra_en"])["cola"] if muestras else None
     return {"estado": estado, "motivo_fin": motivo, "duracion_real_s": perf_counter() - inicio,
+            "adquisicion": None if vision is None else "sin_fotogramas" if sin_fotogramas else "con_fotogramas",
             "vision": datos_v, "sincronizacion": datos_s, "cola": cola,
             "sincronizacion_habilitada": args.sincronizar, "capturas_locales_habilitadas": args.guardar_capturas,
             "sincronizacion_iniciada": sincronizacion is not None,
@@ -268,8 +286,8 @@ def main(argv: list[str] | None = None) -> int:
     if (args.solo_sincronizar or args.autorizar_captura or args.reanudar_sincronizacion) and not args.sincronizar:
         parser.error("Las opciones de cola remota requieren --sincronizar.")
     if args.solo_sincronizar and (args.rtsp or args.video or args.webcam is not None
-                                   or args.guardar_capturas or args.max_fotogramas is not None):
-        parser.error("--solo-sincronizar no utiliza una fuente de video ni guarda capturas.")
+                                   or args.guardar_capturas or args.monitoreo_en_vivo or args.max_fotogramas is not None):
+        parser.error("--solo-sincronizar no utiliza una fuente de video, capturas ni monitoreo en vivo.")
     try:
         destino = _validar_salida(args.salida_json) if args.salida_json else None
     except (OSError, RuntimeError, ValueError):
@@ -284,7 +302,11 @@ def main(argv: list[str] | None = None) -> int:
             print(informe["vision"]["error"], file=sys.stderr)
         if not informe["cierre"]["completo"]:
             print("Cierre incompleto. SQLite conserva las escrituras ya confirmadas.", file=sys.stderr)
-        if args.guardar_capturas:
+        if informe["adquisicion"] == "sin_fotogramas":
+            print("Advertencia: la adquisición terminó sin recibir fotogramas.", file=sys.stderr)
+            if informe["cierre"]["completo"]:
+                print("El programa cerró de forma ordenada.", file=sys.stderr)
+        if args.guardar_capturas or args.monitoreo_en_vivo:
             print("La ausencia de detección humana no garantiza la ausencia real de personas.")
         if informe["vision"] and informe["vision"].get("eventos"):
             print("Los eventos son apariciones observadas. Las detecciones se acumulan por fotograma.")

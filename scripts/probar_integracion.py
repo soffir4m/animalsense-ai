@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from queue import Empty, Queue
@@ -241,6 +242,7 @@ class _Sesion:
     categorias: Counter[str] = field(default_factory=Counter)
     suma_confianza: dict[str, float] = field(default_factory=dict)
     presencia: Counter[bool | None] = field(default_factory=Counter)
+    al_perder_lectura: Callable[[], None] | None = field(default=None, repr=False)
 
     def detener(self, estado: str, error: str | None = None) -> None:
         with self.condicion:
@@ -403,6 +405,8 @@ class _AvisosLectura(logging.Handler):
                 sesion.descartados_desconexion += sesion.pendiente is not None
                 sesion.pendiente = None
                 sesion.tramo += 1
+                if sesion.al_perder_lectura is not None:
+                    sesion.al_perder_lectura()
                 sesion.condicion.notify_all()
 
 
