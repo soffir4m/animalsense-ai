@@ -1,0 +1,192 @@
+.block-container {
+    max-width: 1260px;
+    padding-top: 3rem;
+    padding-bottom: 3.5rem;
+}
+
+[data-testid="stSidebarContent"] {
+    padding-top: 1.5rem;
+}
+
+.as-marca {
+    align-items: center;
+    display: flex;
+    font-size: 1.17rem;
+    font-weight: 700;
+    gap: 0.7rem;
+    margin-bottom: 1.1rem;
+}
+
+.as-monograma {
+    align-items: center;
+    background: #183B30;
+    border-radius: 0.65rem;
+    color: #FFFFFF;
+    display: inline-flex;
+    flex: 0 0 2.35rem;
+    font-size: 0.85rem;
+    font-weight: 600;
+    height: 2.35rem;
+    justify-content: center;
+}
+
+[data-testid="stHeading"] h1 {
+    letter-spacing: -0.035em;
+}
+
+[data-testid="stCaptionContainer"] p {
+    color: #536478;
+}
+
+[data-testid="stAppDeployButton"],
+[data-testid="stMainMenuButton"] {
+    display: none;
+}
+
+[data-testid="stMetric"] {
+    background: #FFFFFF;
+    min-height: 106px;
+}
+
+[data-testid="stMetricLabel"] p {
+    color: #536478;
+    font-weight: 500;
+}
+
+[data-testid="stVerticalBlock"][class*="st-key-tarjeta_"],
+[data-testid="stForm"] {
+    background: #FFFFFF;
+}
+
+[data-testid="stSidebar"] [role="radiogroup"] label p,
+[data-testid="stButton"] button p,
+[data-testid="stFormSubmitButton"] button p {
+    font-weight: 500;
+}
+
+[data-testid="stSidebar"] [role="radiogroup"] label {
+    min-height: 2.5rem;
+    padding-inline: 0.45rem;
+}
+
+.st-key-panel_ingreso {
+    background: #183B30;
+    border-radius: 0.8rem;
+    color: #FFFFFF;
+    min-height: 390px;
+    padding: 2.3rem;
+}
+
+.as-ingreso-titulo {
+    color: #FFFFFF;
+    font-size: clamp(1.9rem, 4vw, 2.75rem);
+    font-weight: 700;
+    letter-spacing: -0.035em;
+    line-height: 1.2;
+    margin: 2.2rem 0 1rem;
+    max-width: 19ch;
+}
+
+.as-ingreso-texto {
+    color: #DCE5DF;
+    font-size: 1rem;
+    line-height: 1.65;
+    max-width: 32ch;
+}
+
+.st-key-panel_ingreso .as-monograma {
+    background: #DCE5DF;
+    color: #183B30;
+}
+
+.as-evidencia {
+    margin: 0;
+}
+
+.as-evidencia img {
+    background: #F5F6F8;
+    border-radius: 0.5rem;
+    display: block;
+    height: auto;
+    max-height: 520px;
+    object-fit: contain;
+    width: 100%;
+}
+
+.as-evidencia figcaption {
+    color: #64748B;
+    font-size: 0.85rem;
+    margin-top: 0.4rem;
+}
+
+#vg-tooltip-element {
+    font-family: Poppins, sans-serif;
+}
+
+.as-dataset-marco {
+    position: relative;
+}
+
+.as-dataset-marco img {
+    max-height: none;
+}
+
+.as-dataset-rejilla::after {
+    background-image: linear-gradient(to right, #FFFFFF85 1px, transparent 1px),
+        linear-gradient(to bottom, #FFFFFF85 1px, transparent 1px);
+    background-size: 10% 10%;
+    content: "";
+    inset: 0;
+    pointer-events: none;
+    position: absolute;
+}
+
+.as-dataset-caja {
+    border: 2px solid #DCE5DF;
+    box-shadow: inset 0 0 0 1px #183B30, 0 0 0 1px #183B30;
+    pointer-events: none;
+    position: absolute;
+    z-index: 1;
+}
+
+.as-dataset-caja > span {
+    background: #183B30;
+    color: #FFFFFF;
+    font-size: 0.75rem;
+    padding: 0.1rem 0.3rem;
+    white-space: nowrap;
+}
+
+.as-dataset-descarga {
+    background: #183B30;
+    border: 1px solid #183B30;
+    border-radius: 0.5rem;
+    color: #FFFFFF;
+    cursor: pointer;
+    font: 500 1rem Poppins, sans-serif;
+    min-height: 2.5rem;
+    padding: 0.5rem 1rem;
+}
+
+.as-dataset-descarga:focus-visible {
+    outline: 2px solid #426556;
+    outline-offset: 3px;
+}
+
+@media (max-width: 620px) {
+    .block-container {
+        padding-left: 1rem;
+        padding-right: 1rem;
+        padding-top: 3rem;
+    }
+
+    .st-key-panel_ingreso {
+        min-height: 0;
+        padding: 1.5rem;
+    }
+
+    .as-ingreso-titulo {
+        font-size: 1.85rem;
+        margin-top: 1.1rem;
+    }
+}

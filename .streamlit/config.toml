@@ -1,0 +1,57 @@
+[server]
+enableStaticServing = true
+
+[client]
+showErrorDetails = "none"
+
+[theme]
+base = "light"
+primaryColor = "#183B30"
+backgroundColor = "#F5F6F8"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#183B30"
+borderColor = "#CBD5D0"
+dataframeBorderColor = "#CBD5D0"
+dataframeHeaderBackgroundColor = "#DCE5DF"
+showWidgetBorder = true
+baseRadius = "0.625rem"
+buttonRadius = "0.5rem"
+font = "Poppins, sans-serif"
+headingFont = "Poppins, sans-serif"
+baseFontSize = 15
+baseFontWeight = 400
+headingFontSizes = ["2.1rem", "1.5rem", "1.25rem", "1.1rem", "1rem", "0.9rem"]
+headingFontWeights = [700, 600, 600, 600, 600, 600]
+metricValueFontSize = "2.15rem"
+metricValueFontWeight = 600
+chartCategoricalColors = ["#183B30", "#426556", "#71877A", "#B1C3B7"]
+
+[theme.sidebar]
+backgroundColor = "#EAF0EC"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#183B30"
+borderColor = "#CBD5D0"
+
+[[theme.fontFaces]]
+family = "Poppins"
+url = "app/static/poppins/Poppins-Regular.ttf"
+style = "normal"
+weight = 400
+
+[[theme.fontFaces]]
+family = "Poppins"
+url = "app/static/poppins/Poppins-Medium.ttf"
+style = "normal"
+weight = 500
+
+[[theme.fontFaces]]
+family = "Poppins"
+url = "app/static/poppins/Poppins-SemiBold.ttf"
+style = "normal"
+weight = 600
+
+[[theme.fontFaces]]
+family = "Poppins"
+url = "app/static/poppins/Poppins-Bold.ttf"
+style = "normal"
+weight = 700
