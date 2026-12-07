@@ -10,6 +10,53 @@ venv/
 
 # Datos locales: datasets, capturas, videos y cola de envíos pendientes
 data/
+datasets/
+capturas/
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+*.db
+*.db-*
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.webm
+*.zip
+
+# Power BI y exportaciones privadas. Las plantillas CSV pueden usar .example.csv.
+AnimalSense-PowerBI/
+*.pbix
+*.pbip
+*.pbir
+*.tmdl
+*.Report/
+*.SemanticModel/
+raw/
+processed/
+exports/
+*.csv
+!*.example.csv
+
+# Respaldos y archivos locales de diagnóstico
+backups/
+*.bak
+*.backup
+*.dump
+*.log
+*.tmp
+
+# Configuración privada de MCP e historial local del asistente
+.mcp.json
+mcp.json
+/.codex/config.toml
+/.codex/auth.json
+/.codex/history.jsonl
+/.codex/sessions/
+/.codex/archived_sessions/
+/.codex/log/
+/.codex/logs/
 
 # Resultados automáticos de YOLO
 runs/

@@ -109,5 +109,8 @@ fi
 
 El resultado es un modelo NCNN FP32 a 640 píxeles. Conserva juntos
 `model.ncnn.param`, `model.ncnn.bin` y `metadata.yaml` en el directorio
-`*_ncnn_model/`, que Git excluye. La selección del directorio NCNN desde el
-YAML de AnimalSense AI se validará en un paso posterior.
+`*_ncnn_model/`, que Git excluye. La ruta predeterminada del
+[perfil de Raspberry Pi](../config/config.raspberry.yaml) es
+`yolo26n_ncnn_model/`, relativa a la raíz del repositorio. Selecciona ese
+perfil con `--config config/config.raspberry.yaml`. Las pruebas con este
+formato están descritas en la [validación multiplataforma](validacion_multiplataforma.md).
