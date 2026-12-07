@@ -22,7 +22,8 @@ _PAGINAS = {
     "Estadísticas": vistas.estadisticas,
     "Dataset de entrenamiento": dataset_entrenamiento,
 }
-_MARCA = '<div class="as-marca"><span aria-hidden="true" class="as-monograma">AS</span>AnimalSense AI</div>'
+_MARCA = ('<div class="as-marca"><span aria-hidden="true" class="as-monograma">AS</span>'
+          '<span class="as-nombre">AnimalSense AI</span></div>')
 
 
 def _iniciar() -> None:
@@ -71,6 +72,11 @@ def _actualizar() -> None:
     st.session_state.pop("datos_panel", None)
 
 
+def _cambiar_seccion() -> None:
+    for area in ("evidencias", "revisiones", "dataset"):
+        st.session_state.pop(f"{area}_directo", None)
+
+
 def _navegacion() -> str:
     with st.sidebar:
         st.html(_MARCA)
@@ -78,7 +84,7 @@ def _navegacion() -> str:
         st.divider()
         st.session_state.setdefault("navegacion_principal", "Resumen")
         pagina = st.radio("Navegación", [_MONITOREO, *_PAGINAS], index=None, key="navegacion_principal",
-                          label_visibility="collapsed")
+                          label_visibility="collapsed", on_change=_cambiar_seccion)
         st.divider()
         st.button("Actualizar datos", on_click=_actualizar, width="stretch")
         st.button("Cerrar sesión", on_click=_cerrar, width="stretch")
@@ -99,7 +105,7 @@ def main() -> None:
             monitoreo_en_vivo(repo)
             return
         if "datos_panel" not in st.session_state:
-            with st.spinner("Consultando Supabase…"):
+            with st.spinner("Cargando eventos, capturas y revisiones…", show_time=True):
                 st.session_state["datos_panel"] = vistas.Panel(**repo.consultar())
         _PAGINAS[pagina](st.session_state["datos_panel"], repo)
     except ErrorWeb as error:

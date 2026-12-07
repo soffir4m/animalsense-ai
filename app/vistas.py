@@ -5,47 +5,46 @@ from __future__ import annotations
 from base64 import b64encode
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from hashlib import blake2s
+from html import escape
+from io import BytesIO
 from math import ceil
 from typing import Any
 from uuid import uuid4
-from zoneinfo import ZoneInfo
 
 import altair as alt
 import pandas as pd
 import streamlit as st
+from PIL import Image
 
+from app.dataset import original_admitido
+from app.filtros import (DECISIONES as _DECISIONES, ESPECIES, MODELO as _MODELO, SIN_REVISION,
+                         Fila, Filtros, abrir, buscar_eventos, cambiar_pagina, captura_coincide, captura_visible,
+                         destino_directo, especie_canonica, especie_texto, fecha_local, paginar, vista_filtros)
 from app.repositorio import ErrorWeb, RepositorioRevisor, datos_revision
 
 
-_ZONA = ZoneInfo("America/Costa_Rica")
 _VERDES = ["#183B30", "#426556", "#71877A", "#DCE5DF"]
-_ESPECIES = {
-    "dog": "Perro", "cat": "Gato", "bird": "Ave", "horse": "Caballo", "sheep": "Oveja",
-    "cow": "Vaca", "elephant": "Elefante", "bear": "Oso", "zebra": "Cebra", "giraffe": "Jirafa",
-}
-_MODELO = {"aceptacion_automatica": "Aceptación automática", "revision_humana": "Revisión solicitada por el modelo"}
-_DECISIONES = {"confirmacion": "Confirmación", "correccion": "Corrección", "falso_positivo": "Falso positivo"}
 _MOTIVOS = {
     "omitida_por_presencia_humana": "Presencia humana detectada",
     "omitida_por_privacidad_indeterminada": "Privacidad indeterminada",
     "omitida_sin_animales": "Sin animales válidos en el fotograma",
     "almacenamiento_desactivado": "Captura local desactivada",
 }
-SIN_REVISION = "Sin revisión humana"
 _BANDEJAS_REVISION = ("Pendientes", "Aceptación automática", "Ya revisados")
-Fila = dict[str, Any]
 
 
-def especie_texto(etiqueta: str) -> str:
-    return _ESPECIES.get(etiqueta, etiqueta.replace("_", " ").capitalize())
+def _caption_literal(texto: str) -> None:
+    """Inserta solo texto en la etiqueta, sin pasar por el parser de Markdown."""
+    st.html(f'<p class="as-metadato">{escape(texto)}</p>')
 
 
-def fecha_local(valor: str | None) -> datetime | None:
-    if valor is None:
-        return None
-    instante = datetime.fromisoformat(valor)
-    return instante.astimezone(_ZONA) if instante.tzinfo is not None else None
+def _tabla_detalles(filas: list[tuple[str, str]]) -> None:
+    contenido = "".join(
+        f'<tr><th scope="row">{escape(dato)}</th><td>{escape(valor)}</td></tr>' for dato, valor in filas
+    )
+    st.html('<table class="as-tabla-detalle"><thead><tr><th scope="col">Dato</th><th scope="col">Valor</th>'
+            f'</tr></thead><tbody>{contenido}</tbody></table>')
 
 
 def _fecha_texto(valor: str | None) -> str:
@@ -53,8 +52,8 @@ def _fecha_texto(valor: str | None) -> str:
     return instante.strftime("%d/%m/%Y · %H:%M:%S") if instante else "Sin fecha"
 
 
-def _confianza(valor: float) -> str:
-    return f"{valor:.1%}".replace(".", ",").replace("%", " %")
+def _confianza(valor: float | None) -> str:
+    return "—" if valor is None else f"{valor:.1%}".replace(".", ",").replace("%", " %")
 
 
 @dataclass
@@ -69,9 +68,11 @@ class Panel:
     por_captura: dict[str, list[Fila]] = field(init=False, default_factory=lambda: defaultdict(list))
     imagenes: dict[str, Fila] = field(init=False, default_factory=dict)
     nombres: dict[str, str] = field(init=False, default_factory=dict)
+    por_id_evento: dict[str, Fila] = field(init=False, default_factory=dict)
 
     def __post_init__(self) -> None:
         self.imagenes = {f["id_captura"]: f for f in self.capturas}
+        self.por_id_evento = {f["id_evento"]: f for f in self.eventos}
         self.nombres = {f["id_dispositivo"]: f["nombre"] for f in self.dispositivos}
         # Una fecha de revisión es obligatoria. El UUID desempata fechas idénticas.
         for fila in sorted(self.revisiones, key=lambda f: (fecha_local(f["fecha_revision"]), f["id_revision"]), reverse=True):
@@ -83,21 +84,23 @@ class Panel:
     def dispositivo(self, fila: Fila) -> str:
         return self.nombres.get(fila["id_dispositivo"], fila["id_dispositivo"])
 
-    def revision(self, fila: Fila) -> str:
+    def ultima_revision(self, fila: Fila) -> Fila | None:
         historial = self.por_evento.get(fila["id_evento"], [])
-        return _DECISIONES[historial[0]["resultado_validacion"]] if historial else SIN_REVISION
+        return historial[0] if historial else None
+
+    def revision(self, fila: Fila) -> str:
+        revision = self.ultima_revision(fila)
+        return _DECISIONES[revision["resultado_validacion"]] if revision else SIN_REVISION
 
     def especie_revisada(self, fila: Fila) -> str:
-        historial = self.por_evento.get(fila["id_evento"], [])
-        if not historial or historial[0]["resultado_validacion"] == "falso_positivo":
+        revision = self.ultima_revision(fila)
+        if not revision or revision["resultado_validacion"] == "falso_positivo":
             return "—"
-        return especie_texto(historial[0]["especie_corregida"] or fila["especie_predominante"])
+        return especie_texto(especie_canonica(revision["especie_corregida"] or fila["especie_predominante"]))
 
     def con_evidencia(self, fila: Fila) -> bool:
         """Distingue una captura visible de una referencia sin archivo disponible."""
-        captura = self.imagenes.get(fila["id_captura"])
-        return bool(captura and captura.get("presencia_humana_detectada") is False
-                    and (captura.get("ruta_original") or captura.get("ruta_anotada")))
+        return captura_visible(self.imagenes.get(fila["id_captura"]))
 
     def pendiente(self, fila: Fila) -> bool:
         return fila["estado_revision"] == "revision_humana" and self.revision(fila) == SIN_REVISION
@@ -117,31 +120,36 @@ def _texto_evento(panel: Panel, fila: Fila) -> str:
             f"· {panel.dispositivo(fila)} · {fila['id_evento'][:8]}")
 
 
-def _tabla_eventos(panel: Panel, filas: list[Fila], *, compacta: bool = False) -> None:
+def _tabla_eventos(panel: Panel, filas: list[Fila], *, clave: str | None = None) -> Fila | None:
     registros = []
     for fila in filas:
         registro = {
             "Fecha de observación": _fecha_texto(fila["fecha_inicio"]),
-            "Especie detectada": especie_texto(fila["especie_predominante"]),
+            "Especie original": especie_texto(fila["especie_predominante"]),
+            "Especie revisada": panel.especie_revisada(fila),
+            "Revisión humana": panel.revision(fila),
+            "Evidencia": "Disponible" if panel.con_evidencia(fila) else "Sin evidencia",
+            "Confianza media": _confianza(fila["confianza_promedio"]),
+            "Duración": f"{fila['duracion_observada_segundos']:.2f} s",
             "Dispositivo": panel.dispositivo(fila),
             "Estado del modelo": _MODELO[fila["estado_revision"]],
-            "Evidencia": "Disponible" if panel.con_evidencia(fila) else "Sin evidencia",
-            "Revisión humana": panel.revision(fila),
         }
-        if not compacta:
-            registro.update({
-                "Categoría": "Principal" if fila["categoria"] == "principal" else "Otra especie",
-                "Duración": f"{fila['duracion_observada_segundos']:.2f} s",
-                "Observaciones": fila["cantidad_observaciones"],
-                "Confianza promedio": _confianza(fila["confianza_promedio"]),
-                "Confianza máxima": _confianza(fila["confianza_maxima"]),
-                "Especie revisada": panel.especie_revisada(fila),
-            })
         registros.append(registro)
-    if registros:
-        st.dataframe(registros, hide_index=True, width="stretch")
-    else:
+    if not registros:
         st.info("No hay eventos para mostrar.")
+        return None
+    tabla = st.dataframe(
+        registros, hide_index=True, width="stretch",
+        key=clave, on_select="rerun" if clave else "ignore", selection_mode="single-row",
+        column_config={"Fecha de observación": st.column_config.TextColumn("Observación", width=164),
+                       "Especie original": st.column_config.TextColumn(width=130),
+                       "Especie revisada": st.column_config.TextColumn(width=130),
+                       "Revisión humana": st.column_config.TextColumn(width=150),
+                       "Evidencia": st.column_config.TextColumn(width=112),
+                       "Confianza media": st.column_config.TextColumn(width=122),
+                       "Duración": st.column_config.TextColumn(width=85)},
+    )
+    return filas[tabla.selection.rows[0]] if clave and tabla.selection.rows else None
 
 
 def _grafico(valores: list[dict[str, Any]], x: str, y: str, *, tipo: str = "barra") -> None:
@@ -150,8 +158,12 @@ def _grafico(valores: list[dict[str, Any]], x: str, y: str, *, tipo: str = "barr
         return
     datos = alt.Chart(pd.DataFrame(valores))
     if tipo == "linea":
+        dias = sorted({v[x] for v in valores})
+        paso = max(1, ceil(len(dias) / 7))
+        marcas = [alt.DateTime(year=int(d[:4]), month=int(d[5:7]), date=int(d[8:]), utc=True) for d in dias[::paso]]
         grafico = datos.mark_line(point=True, color=_VERDES[0]).encode(
-            x=alt.X(f"{x}:T", title=x, scale=alt.Scale(type="utc"), axis=alt.Axis(format="%d/%m")),
+            x=alt.X(f"{x}:T", title=x, scale=alt.Scale(type="utc"),
+                    axis=alt.Axis(values=marcas, format="%d/%m/%y", labelOverlap="greedy")),
             y=alt.Y(f"{y}:Q", title=y, scale=alt.Scale(zero=True)),
             tooltip=[alt.Tooltip(f"{x}:T", format="%d/%m/%Y"), alt.Tooltip(f"{y}:Q")],
         )
@@ -205,9 +217,9 @@ def resumen(panel: Panel, _repo: RepositorioRevisor) -> None:
         _grafico(_conteos(Counter(especie_texto(f["especie_predominante"]) for f in panel.eventos), "Especie"),
                  "Especie", "Eventos")
     with derecha.container(border=True, key="tarjeta_resumen_fechas"):
-        st.subheader("Eventos por fecha de observación")
+        st.subheader("Eventos por fecha")
         _grafico(_por_fecha(panel.eventos), "Fecha", "Eventos", tipo="linea")
-        st.caption("Los eventos sin fecha de observación quedan fuera de la serie.")
+    st.caption("La serie usa las fechas de observación disponibles en hora de Costa Rica.")
     izquierda, derecha = st.columns(2)
     with izquierda.container(border=True, key="tarjeta_resumen_estados"):
         st.subheader("Estado asignado por el modelo")
@@ -217,51 +229,8 @@ def resumen(panel: Panel, _repo: RepositorioRevisor) -> None:
         _grafico(_conteos(Counter("Con evidencia" if panel.con_evidencia(f) else "Sin evidencia"
                                  for f in panel.eventos), "Evidencia"), "Evidencia", "Eventos")
     st.subheader("Eventos recientes")
-    _tabla_eventos(panel, panel.eventos[:6], compacta=True)
+    _tabla_eventos(panel, panel.eventos[:6])
     st.caption("La aceptación automática es un estado del modelo. La confirmación humana se registra en Revisiones.")
-
-
-def filtrar_eventos(
-    panel: Panel, especies: list[str], dispositivos: list[str], estado: str, evidencia: str,
-    desde: date | None = None, hasta: date | None = None,
-) -> list[Fila]:
-    if desde and hasta and desde > hasta:
-        return []
-    filas = []
-    for f in panel.eventos:
-        if especies and f["especie_predominante"] not in especies:
-            continue
-        if dispositivos and f["id_dispositivo"] not in dispositivos:
-            continue
-        if estado == "Pendientes de revisión" and not panel.pendiente(f):
-            continue
-        if estado == "Aceptación automática" and f["estado_revision"] != "aceptacion_automatica":
-            continue
-        if estado == "Revisados por una persona" and panel.revision(f) == SIN_REVISION:
-            continue
-        if evidencia != "Todas" and panel.con_evidencia(f) != (evidencia == "Con evidencia"):
-            continue
-        if desde or hasta:
-            fecha = fecha_local(f["fecha_inicio"])
-            if fecha is None or (desde and fecha.date() < desde) or (hasta and fecha.date() > hasta):
-                continue
-        filas.append(f)
-    return filas
-
-
-def _pagina(filas: list[Fila], clave: str, *, tamano: int = 12) -> list[Fila]:
-    total = ceil(len(filas) / tamano)
-    if total == 0:
-        return filas
-    if total == 1:
-        st.caption("Página 1 de 1")
-        return filas
-    if not 1 <= (st.session_state.get(clave) or 0) <= total:
-        st.session_state[clave] = 1
-    pagina = st.number_input("Página", min_value=1, max_value=total, value=None, step=1,
-                             key=clave, label_visibility="collapsed") or 1
-    st.caption(f"Página {pagina} de {total}")
-    return filas[(pagina - 1) * tamano:pagina * tamano]
 
 
 def _elegir_evento(panel: Panel, filas: list[Fila], clave: str, *, etiqueta: str = "Selecciona un evento") -> Fila | None:
@@ -269,50 +238,78 @@ def _elegir_evento(panel: Panel, filas: list[Fila], clave: str, *, etiqueta: str
     if clave in st.session_state and st.session_state[clave] not in candidatas:
         del st.session_state[clave]
     seleccion = st.selectbox(etiqueta, candidatas, format_func=lambda i: _texto_evento(panel, candidatas[i]),
-                             key=clave, index=None, placeholder="Seleccionar evento")
+                             key=clave, index=None, placeholder="Seleccionar evento", filter_mode=None)
     return candidatas.get(seleccion)
 
 
 def _detalle_evento(panel: Panel, fila: Fila) -> None:
     st.subheader(especie_texto(fila["especie_predominante"]))
-    st.caption(f"{panel.dispositivo(fila)} · {_MODELO[fila['estado_revision']]} · {panel.revision(fila)}")
-    st.table([
-        {"Dato": "Inicio de observación", "Valor": _fecha_texto(fila["fecha_inicio"])},
-        {"Dato": "Fin de observación", "Valor": _fecha_texto(fila["fecha_fin"])},
-        {"Dato": "Fecha de registro en Supabase", "Valor": _fecha_texto(fila["fecha_registro"])},
-        {"Dato": "Especie revisada", "Valor": panel.especie_revisada(fila)},
-        {"Dato": "Duración / observaciones", "Valor": f"{fila['duracion_observada_segundos']:.2f} s · {fila['cantidad_observaciones']}"},
-        {"Dato": "Confianza promedio / máxima", "Valor": f"{_confianza(fila['confianza_promedio'])} · {_confianza(fila['confianza_maxima'])}"},
-        {"Dato": "Fuente / tramo", "Valor": f"{fila['id_fuente']} · {fila['tramo'] or 'Sin dato'}"},
-        {"Dato": "Último bloqueo de captura", "Valor": _MOTIVOS.get(fila.get("ultimo_bloqueo_captura"), "Sin bloqueo registrado")},
-    ], border="horizontal")
+    _caption_literal(f"{panel.dispositivo(fila)} · {_MODELO[fila['estado_revision']]} · {panel.revision(fila)}")
+    _tabla_detalles([
+        ("Inicio de observación", _fecha_texto(fila["fecha_inicio"])),
+        ("Fin de observación", _fecha_texto(fila["fecha_fin"])),
+        ("Fecha de registro en Supabase", _fecha_texto(fila["fecha_registro"])),
+        ("Categoría", "Principal" if fila["categoria"] == "principal" else "Otra especie"),
+        ("Especie revisada", panel.especie_revisada(fila)),
+        ("Duración / observaciones", f"{fila['duracion_observada_segundos']:.2f} s · {fila['cantidad_observaciones']}"),
+        ("Confianza promedio / máxima", f"{_confianza(fila['confianza_promedio'])} · {_confianza(fila['confianza_maxima'])}"),
+        ("Fuente / tramo", f"{fila['id_fuente']} · {fila['tramo'] or 'Sin dato'}"),
+        ("Último bloqueo de captura", _MOTIVOS.get(fila.get("ultimo_bloqueo_captura"), "Sin bloqueo registrado")),
+    ])
+
+
+def _acciones_evento(panel: Panel, fila: Fila, area: str) -> None:
+    captura = panel.imagenes.get(fila["id_captura"])
+    a, b = st.columns(2)
+    a.button("Ver evidencia", key=f"{area}_ver", on_click=abrir, args=("evidencias", fila["id_captura"]),
+             disabled=not captura_visible(captura), width="stretch")
+    if area == "eventos":
+        b.button("Revisar evento", key=f"{area}_revisar", on_click=abrir, args=("revisiones", fila["id_evento"]),
+                 width="stretch")
+    else:
+        _boton_dataset(b, panel, captura, f"{area}_dataset")
 
 
 def eventos(panel: Panel, _repo: RepositorioRevisor) -> None:
-    _cabecera("Eventos", "Filtra y consulta las apariciones. Zona horaria de Costa Rica.")
-    with st.container(border=True, key="tarjeta_filtros"):
-        c1, c2, c3 = st.columns(3)
-        especies = c1.multiselect("Especie detectada", sorted({f["especie_predominante"] for f in panel.eventos}),
-                                   format_func=especie_texto)
-        dispositivos = c2.multiselect("Dispositivo", sorted({f["id_dispositivo"] for f in panel.eventos}),
-                                       format_func=lambda d: panel.nombres.get(d, d))
-        estado = c3.selectbox("Estado", ("Todos", "Pendientes de revisión", "Aceptación automática", "Revisados por una persona"))
-        c1, c2, c3 = st.columns(3)
-        desde = c1.date_input("Observación desde", value=None, format="DD/MM/YYYY")
-        hasta = c2.date_input("Observación hasta", value=None, format="DD/MM/YYYY")
-        evidencia = c3.selectbox("Evidencia", ("Todas", "Con evidencia", "Sin evidencia"))
-    if desde and hasta and desde > hasta:
-        st.warning("La fecha inicial debe ser anterior o igual a la fecha final.")
-    filas = filtrar_eventos(panel, especies, dispositivos, estado, evidencia, desde, hasta)
-    st.caption(f"{len(filas)} eventos. Las fechas nulas se mantienen como «Sin fecha».")
-    pagina = _pagina(filas, "pagina_eventos")
-    _tabla_eventos(panel, pagina)
-    if pagina and (fila := _elegir_evento(panel, pagina, "detalle_eventos")):
+    _cabecera("Eventos", "Apariciones observadas · Hora de Costa Rica.")
+    filtros = vista_filtros("eventos", panel)
+    ordenes = {"Fecha de observación": "fecha_inicio", "Confianza promedio": "confianza_promedio",
+               "Duración": "duracion_observada_segundos"}
+    a, b = st.columns([2, 1])
+    orden = a.selectbox("Ordenar por", ordenes, key="eventos_orden", filter_mode=None,
+                        on_change=cambiar_pagina, args=("eventos",))
+    sentido = b.selectbox("Dirección", ("Descendente", "Ascendente"), key="eventos_sentido", filter_mode=None,
+                          on_change=cambiar_pagina, args=("eventos",))
+    campo = ordenes[orden]
+    filas = buscar_eventos(panel, filtros)
+    con_valor = [f for f in filas if f[campo] is not None]
+    valor = (lambda f: fecha_local(f[campo])) if campo == "fecha_inicio" else (lambda f: f[campo])
+    filas = sorted(con_valor, key=valor, reverse=sentido == "Descendente") + [f for f in filas if f[campo] is None]
+    pagina = paginar(filas, "eventos", ("evento encontrado", "eventos encontrados"))
+    if not pagina:
+        st.info("Ningún evento coincide con estos filtros.")
+        return
+    st.caption("Selecciona una fila para abrir sus acciones y detalles.")
+    claves = "|".join(f["id_evento"] for f in pagina).encode()
+    if fila := _tabla_eventos(panel, pagina, clave=f"eventos_tabla_{blake2s(claves, digest_size=8).hexdigest()}"):
         with st.container(border=True, key="tarjeta_detalle"):
-            _detalle_evento(panel, fila)
+            st.caption(f"UUID del evento · {fila['id_evento']}")
+            _acciones_evento(panel, fila, "eventos")
+            if not panel.con_evidencia(fila):
+                st.info("Este evento no tiene evidencia visual disponible.")
+            with st.expander("Detalles del evento"):
+                _detalle_evento(panel, fila)
 
 
-def _mostrar_imagenes(repo: RepositorioRevisor, captura: Fila | None, clave: str) -> bool:
+def _figura_privada(imagen: bytes, tipo: str, nombre: str, *, miniatura: bool = False) -> None:
+    # Los bytes viajan en el delta de esta sesión, sin URL ni caché de medios.
+    datos = b64encode(imagen).decode("ascii")
+    clase = "as-evidencia as-miniatura" if miniatura else "as-evidencia"
+    st.html(f'<figure class="{clase}"><img src="data:image/{tipo};base64,{datos}" '
+            f'alt="{nombre}"><figcaption>{nombre}</figcaption></figure>')
+
+
+def _mostrar_imagenes(repo: RepositorioRevisor, captura: Fila | None, clave: str, *, abierta: bool = False) -> bool:
     if not captura or captura.get("presencia_humana_detectada") is not False:
         st.info("Este evento no tiene evidencia visual disponible para la revisión.")
         return False
@@ -320,11 +317,13 @@ def _mostrar_imagenes(repo: RepositorioRevisor, captura: Fila | None, clave: str
     if not variantes:
         st.info("Esta captura no tiene archivos disponibles.")
         return False
-    if not st.toggle("Mostrar imágenes privadas", key=f"mostrar_{clave}_{captura['id_captura']}"):
+    uid = captura["id_captura"]
+    if not st.toggle("Mostrar imágenes privadas", value=abierta, key=f"mostrar_{clave}_{uid}"):
         return False
     nombres = {"original": "Original", "anotada": "Anotada", "comparar": "Comparar"}
     vista = st.radio("Vista de la captura", [*variantes, "comparar"] if len(variantes) == 2 else variantes,
-                     format_func=nombres.__getitem__, horizontal=True, key=f"vista_{clave}")
+                     format_func=nombres.__getitem__, horizontal=True, key=f"vista_{clave}_{uid}",
+                     index=2 if len(variantes) == 2 else 0)
     seleccion = variantes if vista == "comparar" else [vista]
     vistas = st.columns(2) if vista == "comparar" else [st.container()]
     disponible = False
@@ -338,38 +337,136 @@ def _mostrar_imagenes(repo: RepositorioRevisor, captura: Fila | None, clave: str
                     raise
                 st.warning(str(error))
                 continue
-            # El contenido viaja dentro del delta de esta sesión, sin enlaces
-            # de Storage ni archivos en el MediaFileManager de Streamlit.
-            datos = b64encode(png).decode("ascii")
-            st.html(f'<figure class="as-evidencia"><img src="data:image/png;base64,{datos}" '
-                    f'alt="Captura {variante} del evento"><figcaption>{nombres[variante]}</figcaption></figure>')
+            _figura_privada(png, "png", nombres[variante])
             disponible = True
     return disponible
 
 
-def evidencias(panel: Panel, repo: RepositorioRevisor) -> None:
-    _cabecera("Evidencias", "Consulta una captura privada y los eventos asociados.")
-    if not panel.capturas:
-        st.info("Todavía no hay capturas disponibles.")
-        return
-    pagina = _pagina(panel.capturas, "pagina_capturas")
-    captura = st.selectbox("Captura", pagina,
-                           format_func=lambda f: f"{_fecha_texto(f['fecha_observacion'])} · {panel.dispositivo(f)} · {f['id_captura'][:8]}",
-                           index=None, placeholder="Seleccionar captura")
-    if captura is None:
-        return
-    _mostrar_imagenes(repo, captura, "galeria")
+def _boton_dataset(zona, panel: Panel, captura: Fila | None, clave: str) -> None:
+    uid = captura["id_captura"] if captura else None
+    disponible = bool(captura and original_admitido(captura)
+                      and any(panel.ultima_revision(f) for f in panel.por_captura.get(uid, ())))
+    zona.button("Validar para dataset", key=clave, disabled=not disponible, on_click=abrir, args=("dataset", uid),
+                help="La anotación requiere un original permitido y al menos un evento con revisión humana.",
+                width="stretch")
+
+
+def _acciones_captura(panel: Panel, captura: Fila, area: str) -> None:
+    uid = captura["id_captura"]
+    eventos = panel.por_captura.get(uid, [])
+    if not eventos:
+        st.caption("Sin eventos asociados.")
+    if len(eventos) > 1:
+        opciones = {f["id_evento"]: f for f in eventos}
+        evento = st.radio("Evento asociado para revisar", opciones, index=None, key=f"{area}_evento_{uid}",
+                          format_func=lambda i: f"{especie_texto(opciones[i]['especie_predominante'])} · Evento {i[:8]}")
+        fila = opciones.get(evento)
+    else:
+        fila = eventos[0] if eventos else None
+    a, b = st.columns(2)
+    a.button("Revisar evento", key=f"{area}_revisar_{uid}", disabled=fila is None, on_click=abrir,
+             args=("revisiones", fila["id_evento"] if fila else None), width="stretch")
+    _boton_dataset(b, panel, captura, f"{area}_dataset_{uid}")
+
+
+def _detalle_captura(panel: Panel, captura: Fila, repo: RepositorioRevisor) -> None:
+    st.subheader("Detalle de la evidencia")
+    st.caption(f"UUID de la captura · {captura['id_captura']}")
+    _mostrar_imagenes(repo, captura, "galeria", abierta=True)
+    _acciones_captura(panel, captura, "detalle_captura")
     with st.expander("Metadatos de la captura"):
-        st.table([
-            {"Dato": "Dispositivo", "Valor": panel.dispositivo(captura)},
-            {"Dato": "Observación", "Valor": _fecha_texto(captura["fecha_observacion"])},
-            {"Dato": "Guardado", "Valor": _fecha_texto(captura["fecha_guardado"])},
-            {"Dato": "Cámara", "Valor": captura["id_camara"] or "Sin dato"},
-            {"Dato": "Fotograma / tramo", "Valor": f"{captura['numero_fotograma'] or 'Sin dato'} / {captura['tramo'] or 'Sin dato'}"},
-            {"Dato": "Resolución", "Valor": f"{captura['ancho']} × {captura['alto']} px" if captura["ancho"] else "Sin dato"},
-        ], border="horizontal")
+        _tabla_detalles([
+            ("Dispositivo", panel.dispositivo(captura)),
+            ("Observación", _fecha_texto(captura["fecha_observacion"])),
+            ("Guardado", _fecha_texto(captura["fecha_guardado"])),
+            ("Cámara", captura["id_camara"] or "Sin dato"),
+            ("Fotograma / tramo", f"{captura['numero_fotograma'] or 'Sin dato'} / {captura['tramo'] or 'Sin dato'}"),
+            ("Resolución", f"{captura['ancho']} × {captura['alto']} px" if captura["ancho"] else "Sin dato"),
+        ])
     st.subheader("Eventos asociados")
-    _tabla_eventos(panel, panel.por_captura.get(captura["id_captura"], []), compacta=True)
+    _tabla_eventos(panel, panel.por_captura.get(captura["id_captura"], []))
+
+
+def _datos_captura(panel: Panel, captura: Fila) -> Fila:
+    eventos = panel.por_captura.get(captura["id_captura"], [])
+
+    def resumir(valores) -> str:
+        return ", ".join(dict.fromkeys(valor for valor in valores if valor != "—")) or "—"
+
+    return {
+        "Captura": captura["id_captura"][:8], "Observación": _fecha_texto(captura["fecha_observacion"]),
+        "Especie original": resumir(especie_texto(f["especie_predominante"]) for f in eventos),
+        "Especie revisada": resumir(panel.especie_revisada(f) for f in eventos),
+        "Confianza media": resumir(_confianza(f["confianza_promedio"]) for f in eventos),
+        "Revisión humana": resumir(panel.revision(f) for f in eventos),
+        "Dispositivo": panel.dispositivo(captura), "Eventos asociados": len(eventos),
+    }
+
+
+def _miniatura(repo: RepositorioRevisor, captura: Fila) -> None:
+    if not captura_visible(captura):
+        st.caption("Imagen privada no disponible.")
+        return
+    variante = "original" if captura.get("ruta_original") else "anotada"
+    try:
+        png = repo.imagen(captura, variante)
+        with Image.open(BytesIO(png), formats=["PNG"]) as imagen:
+            if imagen.width * imagen.height > 32_000_000:
+                raise ValueError("Resolución excesiva.")
+            imagen.thumbnail((480, 270))
+            salida = BytesIO()
+            imagen.convert("RGB").save(salida, format="JPEG", quality=78)
+    except ErrorWeb as error:
+        if error.codigo in ("sesion", "permiso"):
+            raise
+        st.caption("Miniatura no disponible.")
+    except (OSError, ValueError, Image.DecompressionBombError):
+        st.caption("Miniatura no disponible.")
+    else:
+        _figura_privada(salida.getvalue(), "jpeg", "Imagen original" if variante == "original" else "Imagen anotada",
+                        miniatura=True)
+
+
+def evidencias(panel: Panel, repo: RepositorioRevisor) -> None:
+    _cabecera("Evidencias", "Capturas privadas y apariciones asociadas.")
+    if captura := destino_directo("evidencias", panel.imagenes, "La captura"):
+        _detalle_captura(panel, captura, repo)
+        return
+    filtros = vista_filtros("evidencias", panel)
+    filas = [c for c in panel.capturas if captura_coincide(panel, c, filtros)]
+    vista = st.radio("Vista de resultados", ("Galería", "Tabla"), horizontal=True, key="evidencias_vista")
+    pagina = paginar(filas, "evidencias", ("captura encontrada", "capturas encontradas"), tamanos=(6, 12))
+    if not pagina:
+        st.info("Ninguna captura coincide con estos filtros.")
+        return
+    if vista == "Tabla":
+        st.dataframe([_datos_captura(panel, c) for c in pagina], hide_index=True, width="stretch",
+                     column_config={"Observación": st.column_config.TextColumn(width=164),
+                                    "Revisión humana": st.column_config.TextColumn(width=152)})
+        opciones = {c["id_captura"]: _datos_captura(panel, c) for c in pagina}
+        uid = st.selectbox("Captura para abrir", opciones, index=None, placeholder="Seleccionar captura",
+                           filter_mode=None, format_func=lambda i: f"{opciones[i]['Captura']} · "
+                           f"{opciones[i]['Especie original']} · {opciones[i]['Observación']}")
+        st.button("Ver evidencia", disabled=uid is None, on_click=abrir, args=("evidencias", uid))
+        if uid is not None:
+            _acciones_captura(panel, panel.imagenes[uid], "tabla_capturas")
+        return
+    miniaturas = st.toggle("Mostrar miniaturas privadas", key="evidencias_miniaturas")
+    columnas = st.columns(2)
+    for indice, captura in enumerate(pagina):
+        uid = captura["id_captura"]
+        datos = _datos_captura(panel, captura)
+        with columnas[indice % 2].container(border=True, key=f"tarjeta_galeria_{uid}"):
+            st.markdown(f"**{datos['Especie original']}** · Captura {datos['Captura']}")
+            _caption_literal(f"{datos['Observación']} · {datos['Dispositivo']}")
+            if miniaturas:
+                with st.spinner("Cargando miniatura…"):
+                    _miniatura(repo, captura)
+            _caption_literal(f"Especie revisada · {datos['Especie revisada']}")
+            st.caption(f"{datos['Revisión humana']} · Confianza media {datos['Confianza media']}")
+            st.button("Ver evidencia", key=f"evidencia_abrir_{uid}", on_click=abrir, args=("evidencias", uid),
+                      width="stretch")
+            _acciones_captura(panel, captura, "galeria")
 
 
 def _historial(panel: Panel, fila: Fila) -> None:
@@ -406,14 +503,13 @@ def _enviar_borrador(repo: RepositorioRevisor, borrador: Fila, *, desde_formular
     st.session_state.pop("borrador_revision", None)
     st.session_state.pop("datos_panel", None)
     st.session_state["aviso_revision"] = "Revisión guardada y verificada en Supabase."
+    st.session_state["revisiones_ultima_guardada"] = borrador["evento"]
     st.rerun()
 
 
 def abrir_revision_evento(identificador: str | None) -> None:
     """Solicita abrir una aparición concreta desde otra página autenticada."""
-    if identificador is not None:
-        st.session_state["revision_evento_directo"] = identificador
-        st.session_state["navegacion_principal"] = "Revisiones"
+    abrir("revisiones", identificador)
 
 
 def _bandeja_revision(panel: Panel, fila: Fila) -> str:
@@ -422,86 +518,42 @@ def _bandeja_revision(panel: Panel, fila: Fila) -> str:
     return "Pendientes" if panel.pendiente(fila) else "Aceptación automática"
 
 
-def _reiniciar_pagina_revision() -> None:
-    st.session_state["pagina_revisiones"] = 1
-    st.session_state.pop("revisar_evento", None)
-
-
-def _cambiar_filtros_revision() -> None:
-    _reiniciar_pagina_revision()
-    st.session_state["revision_buscar_bandeja"] = True
-
-
-def _limpiar_filtros_revision() -> None:
-    for clave in ("revision_uuid", "revision_especies", "revision_evidencia", "revision_desde", "revision_hasta",
-                  "revision_buscar_bandeja"):
-        st.session_state.pop(clave, None)
-    _reiniciar_pagina_revision()
-
-
-def _uuid_busqueda(texto: str) -> str:
-    return texto.strip().casefold().replace("-", "")
-
-
 def _seleccion_revision(panel: Panel) -> Fila | None:
-    directo = st.session_state.pop("revision_evento_directo", None)
-    if directo is not None:
-        fila = next((f for f in panel.eventos if f["id_evento"] == directo), None)
-        if fila is None:
-            st.warning("El evento solicitado ya no está disponible.")
-        else:
-            _limpiar_filtros_revision()
-            st.session_state["revision_uuid"] = directo
-            st.session_state["revision_bandeja"] = _bandeja_revision(panel, fila)
-            st.session_state["revisar_evento"] = directo
-
-    with st.container(border=True, key="tarjeta_revision_filtros"):
-        busqueda = st.text_input("Buscar por UUID del evento", value=None, key="revision_uuid",
-                                  on_change=_cambiar_filtros_revision, placeholder="UUID completo o parcial",
-                                  help="Busca en las tres bandejas.") or ""
-        a, b = st.columns(2)
-        especies = a.multiselect("Especie original", sorted({f["especie_predominante"] for f in panel.eventos}),
-                                 format_func=especie_texto, key="revision_especies", on_change=_cambiar_filtros_revision)
-        evidencia = b.selectbox("Evidencia", ("Todos", "Con evidencia", "Sin evidencia"),
-                                key="revision_evidencia", on_change=_cambiar_filtros_revision)
-        a, b = st.columns(2)
-        desde = a.date_input("Observación desde", value=None, format="DD/MM/YYYY",
-                             key="revision_desde", on_change=_cambiar_filtros_revision)
-        hasta = b.date_input("Observación hasta", value=None, format="DD/MM/YYYY",
-                             key="revision_hasta", on_change=_cambiar_filtros_revision)
-        st.button("Limpiar filtros", on_click=_limpiar_filtros_revision)
-
-    if desde and hasta and desde > hasta:
-        st.warning("La fecha inicial debe ser anterior o igual a la fecha final.")
-    coincidencias = filtrar_eventos(panel, especies, [], "Todos", "Todas" if evidencia == "Todos" else evidencia, desde, hasta)
-    termino = _uuid_busqueda(busqueda)
+    filtros = vista_filtros("revisiones", panel)
+    coincidencias = buscar_eventos(panel, filtros)
     bandejas = {nombre: [] for nombre in _BANDEJAS_REVISION}
     for fila in coincidencias:
-        if not termino or termino in _uuid_busqueda(fila["id_evento"]):
-            bandejas[_bandeja_revision(panel, fila)].append(fila)
-
-    seleccionada = st.session_state.get("revision_bandeja")
-    if seleccionada not in bandejas:
-        seleccionada = st.session_state["revision_bandeja"] = "Pendientes"
-    if st.session_state.pop("revision_buscar_bandeja", False) and termino and not bandejas[seleccionada]:
+        bandejas[_bandeja_revision(panel, fila)].append(fila)
+    seleccionada = st.session_state.setdefault("revision_bandeja", "Pendientes")
+    if (st.session_state.pop("revisiones_cambiar_bandeja", False)
+            and (filtros.evento.strip() or filtros.captura.strip()) and not bandejas[seleccionada]):
         destino = next((nombre for nombre, filas in bandejas.items() if filas), None)
         if destino is not None:
             st.session_state["revision_bandeja"] = destino
     bandeja = st.segmented_control("Bandeja de revisión", _BANDEJAS_REVISION, selection_mode="single", key="revision_bandeja",
-                                   on_change=_reiniciar_pagina_revision) or "Pendientes"
+                                   required=True, on_change=cambiar_pagina, args=("revisiones",)) or "Pendientes"
     filas = bandejas[bandeja]
-    cantidad = len(filas)
-    st.caption(f"{cantidad} {'resultado' if cantidad == 1 else 'resultados'} en esta bandeja.")
-    if termino:
-        total = sum(map(len, bandejas.values()))
-        recuentos = " · ".join(f"{nombre} {len(grupo)}" for nombre, grupo in bandejas.items())
-        st.caption(f"{total} en las tres bandejas · {recuentos}")
+    recuentos = " · ".join(f"{nombre} {len(grupo)}" for nombre, grupo in bandejas.items())
+    etiqueta = "evento encontrado" if len(coincidencias) == 1 else "eventos encontrados"
+    st.caption(f"{len(coincidencias)} {etiqueta} · {recuentos}")
     if not filas:
         st.info("No hay eventos que coincidan con la búsqueda y los filtros en esta bandeja.")
         return None
-    if termino and cantidad == 1 and not st.session_state.get("revisar_evento"):
-        st.session_state["revisar_evento"] = filas[0]["id_evento"]
-    return _elegir_evento(panel, _pagina(filas, "pagina_revisiones"), "revisar_evento")
+    pagina = paginar(filas, "revisiones", ("evento en esta bandeja", "eventos en esta bandeja"))
+    if len(filas) == 1:
+        return filas[0]
+    return _elegir_evento(panel, pagina, "revisar_evento")
+
+
+def _siguiente_pendiente(panel: Panel, identificador: str) -> None:
+    filtros = Filtros(**st.session_state.get("revisiones_filtros", {}))
+    pendientes = {f["id_evento"] for f in buscar_eventos(panel, filtros)
+                  if panel.pendiente(f) and f["id_evento"] != identificador}
+    orden = list(panel.por_id_evento)
+    posicion = orden.index(identificador) + 1 if identificador in panel.por_id_evento else 0
+    siguiente = next((e for e in orden[posicion:] + orden[:posicion] if e in pendientes), None)
+    st.button("Siguiente evento pendiente", disabled=siguiente is None, on_click=abrir, args=("revisiones", siguiente),
+              help="Avanza por la bandeja Pendientes con los filtros actuales.")
 
 
 def revisiones(panel: Panel, repo: RepositorioRevisor) -> None:
@@ -515,14 +567,26 @@ def revisiones(panel: Panel, repo: RepositorioRevisor) -> None:
         if st.button("Reintentar revisión", type="primary"):
             _enviar_borrador(repo, borrador)
         return
-    fila = _seleccion_revision(panel)
+    fila = destino_directo("revisiones", panel.por_id_evento, "El evento") or _seleccion_revision(panel)
+    ultimo = st.session_state.get("revisiones_ultima_guardada")
+    if fila or ultimo:
+        _siguiente_pendiente(panel, fila["id_evento"] if fila else ultimo)
+    if ultimo and (not fila or fila["id_evento"] != ultimo) and (guardada := panel.por_id_evento.get(ultimo)):
+        with st.container(border=True, key="tarjeta_revision_guardada"):
+            _caption_literal(f"Última revisión guardada · {_texto_evento(panel, guardada)}")
+            _acciones_evento(panel, guardada, "revision_guardada")
     if fila is None:
         return
     evento = fila["id_evento"]
     datos, evidencia = st.columns(2)
     with datos.container(border=True, key="tarjeta_revision_detalle"):
         st.caption(f"UUID del evento · {evento}")
-        _detalle_evento(panel, fila)
+        st.subheader(especie_texto(fila["especie_predominante"]))
+        _caption_literal(f"{_fecha_texto(fila['fecha_inicio'])} · {panel.dispositivo(fila)} · {_confianza(fila['confianza_promedio'])}")
+        st.caption(f"Revisión humana · {panel.revision(fila)}")
+        _acciones_evento(panel, fila, "revisiones")
+        with st.expander("Detalles del evento"):
+            _detalle_evento(panel, fila)
     with evidencia.container(border=True, key="tarjeta_revision_evidencia"):
         st.subheader("Evidencia visual")
         verificada = _mostrar_imagenes(repo, panel.imagenes.get(fila["id_captura"]), "revision")
@@ -535,8 +599,15 @@ def revisiones(panel: Panel, repo: RepositorioRevisor) -> None:
                           horizontal=True, key=f"accion_{evento}")
         if not verificada:
             st.warning("Si decides sin una imagen revisada en esta pantalla, documenta la fuente que sustenta tu decisión.")
+        corregida = None
+        if accion == "correccion":
+            corregida = st.selectbox("Especie corregida", [*sorted(ESPECIES, key=especie_texto), "otra"],
+                                     format_func=lambda e: "Otra especie…" if e == "otra" else especie_texto(e),
+                                     index=None, placeholder="Seleccionar especie", filter_mode=None,
+                                     key=f"especie_corregida_{evento}")
         with st.form(f"revision_{evento}_{accion}"):
-            especie = st.text_input("Especie corregida", max_chars=80, placeholder="Ejemplo · Gato") if accion == "correccion" else ""
+            especie = (st.text_input("Nombre de la especie", max_chars=80, placeholder="Escribe el nombre común")
+                       if corregida == "otra" else corregida or "")
             observaciones = st.text_area("Observaciones" if verificada else "Justificación de la decisión", max_chars=500)
             aceptar = st.checkbox("Confirmo que la información respalda esta decisión.")
             if st.form_submit_button("Guardar revisión", type="primary"):
@@ -545,7 +616,7 @@ def revisiones(panel: Panel, repo: RepositorioRevisor) -> None:
                         raise ErrorWeb("validacion", "Confirma la decisión antes de guardarla.")
                     if not verificada and not observaciones.strip():
                         raise ErrorWeb("validacion", "Escribe una justificación antes de decidir sin evidencia visual.")
-                    valores = datos_revision(accion or "", especie, observaciones)
+                    valores = datos_revision(accion or "", especie_canonica(especie), observaciones)
                 except ErrorWeb as error:
                     st.error(str(error))
                     return
@@ -603,4 +674,4 @@ def estadisticas(panel: Panel, _repo: RepositorioRevisor) -> None:
     st.subheader("Falsos positivos registrados")
     rechazadas = [f for f in filas if panel.revision(f) == _DECISIONES["falso_positivo"]]
     st.caption("La tabla usa la última decisión por evento. El conteo describe la muestra revisada.")
-    _tabla_eventos(panel, _pagina(rechazadas, "pagina_falsos"), compacta=True)
+    _tabla_eventos(panel, paginar(rechazadas, "falsos", ("evento rechazado", "eventos rechazados")))

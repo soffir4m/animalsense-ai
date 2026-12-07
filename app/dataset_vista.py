@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from base64 import b64encode
 from collections import Counter, defaultdict
-from datetime import date
 from uuid import uuid4
 
 import streamlit as st
@@ -12,13 +11,14 @@ import streamlit as st
 from app.dataset import (CLASES, COORDENADAS, MAX_OBJETOS, Fila, contexto, datos_validacion,
                          estado_captura, exportar_zip, identificar_png, original_admitido, retirada,
                          validar_objetos)
+from app.filtros import (DECISIONES as _RESULTADOS, abrir, captura_coincide, captura_visible,
+                         destino_directo, paginar, vista_filtros)
 from app.repositorio import ErrorWeb, RepositorioRevisor
-from app.vistas import (Panel, _confianza, _fecha_texto, _grafico, _pagina, _texto_evento,
-                        abrir_revision_evento, especie_texto, fecha_local)
+from app.vistas import (Panel, _caption_literal, _confianza, _fecha_texto, _grafico, _texto_evento,
+                        abrir_revision_evento, especie_texto)
 
 
 _APTA = "Apta para exportación"
-_RESULTADOS = {"confirmacion": "Confirmación", "correccion": "Corrección", "falso_positivo": "Falso positivo"}
 _ESTADO = "dataset_borrador"
 _PENDIENTE = "dataset_guardado_pendiente"
 
@@ -47,32 +47,6 @@ def _registros(panel: Panel, versiones: list[Fila]) -> list[Fila]:
     return filas
 
 
-def filtrar(
-    filas: list[Fila], originales: list[str], corregidas: list[str], resultado: str, estado: str,
-    desde: date | None, hasta: date | None,
-) -> list[Fila]:
-    visibles = []
-    for ficha in filas:
-        if estado != "Todos" and ficha["estado"] != estado:
-            continue
-        if originales or corregidas or resultado != "Todos":
-            por_evento = {r["id_evento"]: r for r in ficha["revisadas"]}
-            coincide = any(
-                (not originales or evento["especie_predominante"] in originales)
-                and (not corregidas or revision.get("especie_corregida") in corregidas)
-                and (resultado == "Todos" or revision.get("resultado_validacion") == resultado)
-                for evento in ficha["eventos"] for revision in (por_evento.get(evento["id_evento"], {}),)
-            )
-            if not coincide:
-                continue
-        if desde or hasta:
-            fecha = fecha_local(ficha["captura"]["fecha_observacion"])
-            if fecha is None or (desde and fecha.date() < desde) or (hasta and fecha.date() > hasta):
-                continue
-        visibles.append(ficha)
-    return visibles
-
-
 def _indicadores(filas: list[Fila]) -> None:
     revisadas = [f for f in filas if f["revisadas"]]
     validadas = [f for f in filas if f["validacion"] and f["validacion"]["estado"] == "validada"]
@@ -93,28 +67,10 @@ def _indicadores(filas: list[Fila]) -> None:
                "La exportación comprueba de nuevo que el archivo original coincida con la validación.")
 
 
-def _filtros(filas: list[Fila]) -> list[Fila]:
-    with st.container(border=True, key="tarjeta_dataset_filtros"):
-        st.subheader("Filtrar capturas")
-        a, b, c = st.columns(3)
-        originales = sorted({e["especie_predominante"] for f in filas for e in f["eventos"]})
-        corregidas = sorted({r["especie_corregida"] for f in filas for r in f["revisadas"] if r["especie_corregida"]})
-        original = a.multiselect("Especie original", originales, format_func=especie_texto)
-        corregida = b.multiselect("Especie corregida", corregidas, format_func=especie_texto)
-        resultado = c.selectbox("Resultado de revisión", ["Todos", *_RESULTADOS], format_func=lambda x: _RESULTADOS.get(x, x))
-        a, b, c = st.columns(3)
-        estado = a.selectbox("Estado de validación", ["Todos", *sorted({f["estado"] for f in filas})])
-        desde = b.date_input("Observación desde", value=None, format="DD/MM/YYYY")
-        hasta = c.date_input("Observación hasta", value=None, format="DD/MM/YYYY")
-    if desde and hasta and desde > hasta:
-        st.warning("La fecha inicial debe ser anterior o igual a la fecha final.")
-        return []
-    return filtrar(filas, original, corregida, resultado, estado, desde, hasta)
-
-
-def _nombre(panel: Panel, ficha: Fila) -> str:
+def _nombre(ficha: Fila) -> str:
     captura = ficha["captura"]
-    return f"{_fecha_texto(captura['fecha_observacion'])} · {panel.dispositivo(captura)} · {captura['id_captura'][:8]}"
+    especies = ", ".join(dict.fromkeys(especie_texto(f["especie_predominante"]) for f in ficha["eventos"]))
+    return f"{especies or 'Sin evento'} · {_fecha_texto(captura['fecha_observacion'])} · {captura['id_captura'][:8]}"
 
 
 def _figura(png: bytes, titulo: str, ancho: int, alto: int, objetos: list[Fila], *, rejilla: bool) -> None:
@@ -148,6 +104,7 @@ def _historial(panel: Panel, ficha: Fila) -> None:
     else:
         destino = st.selectbox("Evento para revisar", eventos, index=None,
                                format_func=lambda uid: _texto_evento(panel, eventos[uid]),
+                               placeholder="Seleccionar un evento", filter_mode=None,
                                key=f"dataset_evento_revision_{ficha['captura']['id_captura']}")
     st.button("Revisar evento", disabled=destino is None, on_click=abrir_revision_evento, args=(destino,))
     if ficha["historial"]:
@@ -237,10 +194,12 @@ def _editor(ficha: Fila, repo: RepositorioRevisor, png: tuple[int, int, str], ob
                "La cuadrícula de la vista previa marca intervalos del 10 %. Añade una caja por objeto.")
     if len(objetos) < MAX_OBJETOS:
         with st.form(f"dataset_caja_{uid}", clear_on_submit=True):
-            clase = st.selectbox("Especie del objeto", list(CLASES), format_func=CLASES.__getitem__)
+            clase = st.selectbox("Especie del objeto", list(CLASES), format_func=CLASES.__getitem__, filter_mode=None)
             enlaces = st.multiselect(
                 "Eventos revisados que corresponden a este objeto", list(ficha["requeridos"]),
                 format_func=lambda e: f"{CLASES[ficha['requeridos'][e]]} · {e[:8]}",
+                placeholder="Seleccionar eventos" if ficha["requeridos"] else "Sin eventos para vincular",
+                filter_mode=None, select_all=False, disabled=not ficha["requeridos"],
                 help="Déjalo vacío si anotaste un objeto adicional sin una revisión de evento asociada.",
             )
             a, b = st.columns(2)
@@ -262,7 +221,7 @@ def _editor(ficha: Fila, repo: RepositorioRevisor, png: tuple[int, int, str], ob
                        "Derecha": o["x_max"], "Inferior": o["y_max"], "Eventos vinculados": len(o["eventos"])}
                       for i, o in enumerate(objetos, 1)], hide_index=True, width="stretch")
         quitar = st.selectbox("Caja para retirar del borrador", list(range(1, len(objetos) + 1)),
-                             key=f"dataset_quitar_{uid}", index=None)
+                             key=f"dataset_quitar_{uid}", index=None, placeholder="Seleccionar caja", filter_mode=None)
         if st.button("Quitar caja", disabled=quitar is None):
             objetos.pop(quitar - 1)
             st.rerun()
@@ -291,6 +250,9 @@ def _ficha(panel: Panel, ficha: Fila, repo: RepositorioRevisor, habilitada: bool
     uid = captura["id_captura"]
     validacion = ficha["validacion"]
     st.markdown(f"**{ficha['estado']}**")
+    _caption_literal(f"UUID de la captura · {uid} · {panel.dispositivo(captura)}")
+    st.button("Ver evidencia", key="dataset_ver_evidencia", disabled=not captura_visible(captura),
+              on_click=abrir, args=("evidencias", uid))
     if validacion:
         st.caption(f"Última versión guardada · {_fecha_texto(validacion['fecha_validacion'])}")
         if habilitada and validacion["estado"] == "validada":
@@ -402,14 +364,15 @@ def _enlace_zip(datos: bytes) -> None:
 </script>""", unsafe_allow_javascript=True)
 
 
-def _exportacion(panel: Panel, fichas: list[Fila], repo: RepositorioRevisor) -> None:
+def _exportacion(fichas: list[Fila], repo: RepositorioRevisor) -> None:
     st.subheader("Exportar anotaciones")
     st.caption("El esquema actual no identifica sesiones independientes. El ZIP prepara imágenes y etiquetas sin asignar entrenamiento y validación.")
     aptas = {f["captura"]["id_captura"]: f for f in fichas if f["estado"] == _APTA}
     if not aptas:
         st.info("Todavía no hay imágenes aptas para descargar.")
         return
-    ids = st.multiselect("Capturas para el ZIP", aptas, format_func=lambda uid: _nombre(panel, aptas[uid]))
+    ids = st.multiselect("Capturas para el ZIP", aptas, format_func=lambda uid: _nombre(aptas[uid]),
+                         placeholder="Seleccionar capturas validadas", filter_mode=None, select_all=False)
     autorizada = st.checkbox("La descarga local de estas evidencias privadas está autorizada.")
     if st.button("Generar ZIP", type="primary", disabled=not ids or not autorizada):
         def generar() -> None:
@@ -446,27 +409,36 @@ def dataset_entrenamiento(panel: Panel, repo: RepositorioRevisor) -> None:
         st.warning("Falta aplicar la migración validaciones_dataset.sql. Puedes consultar evidencias y revisiones. "
                    "El guardado y la exportación estarán disponibles después de aplicarla.")
     filas = _registros(panel, versiones)
-    _indicadores(filas)
     if intento := st.session_state.get(_PENDIENTE):
         st.warning("Hay una validación pendiente de confirmar. Un reintento conserva su UUID.")
         if st.button("Reintentar validación"):
             _operacion(lambda: _confirmar(repo, intento["captura"], intento["datos"]))
         return
+    por_id = {f["captura"]["id_captura"]: f for f in filas}
+    if ficha := destino_directo("dataset", por_id, "La captura"):
+        _ficha(panel, ficha, repo, habilitada)
+        return
     if filas:
-        vistas = _filtros(filas)
+        filtros = vista_filtros("dataset", panel, estados=sorted({f["estado"] for f in filas}))
+        vistas = [f for f in filas if captura_coincide(panel, f["captura"], filtros, estado=f["estado"])]
         seleccion, analisis, exportacion = st.tabs(["Anotación", "Análisis", "Exportación"])
         with seleccion:
-            if not vistas:
+            pagina = paginar(vistas, "dataset", ("captura encontrada", "capturas encontradas"))
+            if not pagina:
                 st.info("Ninguna captura coincide con estos filtros.")
             else:
-                candidatas = {f["captura"]["id_captura"]: f for f in _pagina(vistas, "dataset_pagina")}
-                uid = st.selectbox("Selecciona una captura", candidatas, index=None, format_func=lambda u: _nombre(panel, candidatas[u]))
+                candidatas = {f["captura"]["id_captura"]: f for f in pagina}
+                uid = st.selectbox("Selecciona una captura", candidatas, index=0 if len(vistas) == 1 else None,
+                                   format_func=lambda u: f"{_nombre(candidatas[u])} · {candidatas[u]['estado']}",
+                                   filter_mode=None,
+                                   placeholder="Seleccionar captura")
                 if uid:
                     _ficha(panel, candidatas[uid], repo, habilitada)
         with analisis:
+            _indicadores(vistas)
             _analisis(vistas)
         with exportacion:
-            _exportacion(panel, vistas, repo)
+            _exportacion(vistas, repo)
     else:
         st.info("Todavía no hay capturas disponibles.")
     with st.expander("Del monitoreo al futuro reentrenamiento"):

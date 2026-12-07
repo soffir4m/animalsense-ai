@@ -8,13 +8,23 @@
     padding-top: 1.5rem;
 }
 
+[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] {
+    padding-inline: clamp(0.8rem, 2vw, 1.6rem);
+}
+
 .as-marca {
     align-items: center;
     display: flex;
     font-size: 1.17rem;
     font-weight: 700;
-    gap: 0.7rem;
+    gap: 0.6rem;
     margin-bottom: 1.1rem;
+}
+
+.as-nombre {
+    line-height: 1.25;
+    overflow-wrap: normal;
+    word-break: normal;
 }
 
 .as-monograma {
@@ -34,8 +44,39 @@
     letter-spacing: -0.035em;
 }
 
-[data-testid="stCaptionContainer"] p {
-    color: #536478;
+[data-testid="stCaptionContainer"] p,
+.as-metadato {
+    color: #44576A;
+}
+
+.as-metadato {
+    font-size: 0.875rem;
+    margin: 0;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+
+.as-tabla-detalle {
+    border-collapse: collapse;
+    font-size: 0.875rem;
+    width: 100%;
+}
+
+.as-tabla-detalle :is(th, td) {
+    border-bottom: 1px solid #CBD5D0;
+    padding: 0.5rem 0.75rem;
+    text-align: left;
+    vertical-align: top;
+}
+
+.as-tabla-detalle thead th {
+    background: #DCE5DF;
+}
+
+.as-tabla-detalle tbody :is(th, td) {
+    font-weight: 400;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
 }
 
 [data-testid="stAppDeployButton"],
@@ -67,6 +108,14 @@
 [data-testid="stSidebar"] [role="radiogroup"] label {
     min-height: 2.5rem;
     padding-inline: 0.45rem;
+}
+
+[data-testid="stSidebar"] [role="radiogroup"] label p {
+    line-height: 1.4;
+    overflow-wrap: normal;
+    text-wrap: pretty;
+    white-space: normal;
+    word-break: normal;
 }
 
 .st-key-panel_ingreso {
@@ -114,7 +163,7 @@
 }
 
 .as-evidencia figcaption {
-    color: #64748B;
+    color: #44576A;
     font-size: 0.85rem;
     margin-top: 0.4rem;
 }
@@ -173,6 +222,11 @@
     outline-offset: 3px;
 }
 
+.as-miniatura img {
+    aspect-ratio: 16 / 9;
+    max-height: 220px;
+}
+
 @media (max-width: 620px) {
     .block-container {
         padding-left: 1rem;
@@ -188,5 +242,14 @@
     .as-ingreso-titulo {
         font-size: 1.85rem;
         margin-top: 1.1rem;
+    }
+
+    [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [class*="st-key-tarjeta_galeria_"]) {
+        flex-wrap: wrap;
+    }
+
+    [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [class*="st-key-tarjeta_galeria_"]) > [data-testid="stColumn"] {
+        flex: 1 1 100%;
+        min-width: 100%;
     }
 }
